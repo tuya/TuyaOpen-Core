@@ -23,11 +23,9 @@ endif()
 
 set(_cloud_incs
     ${CMAKE_CURRENT_SOURCE_DIR}/cloud
-    ${CMAKE_CURRENT_SOURCE_DIR}/file_storage
     ${CMAKE_CURRENT_SOURCE_DIR}/protocol
     ${CMAKE_CURRENT_SOURCE_DIR}/schema
     ${CMAKE_CURRENT_SOURCE_DIR}/lan
-    ${CMAKE_CURRENT_SOURCE_DIR}/weather
 )
 
 # BLE network configuration is the self-contained module ble/ble_netcfg.c,

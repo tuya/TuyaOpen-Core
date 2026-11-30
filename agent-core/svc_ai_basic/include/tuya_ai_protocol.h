@@ -39,6 +39,10 @@
 #ifndef AI_MAX_ATTR_NUM
 #define AI_MAX_ATTR_NUM 10
 #endif
+
+#ifndef AI_BIZ_MAX_NUM
+#define AI_BIZ_MAX_NUM 5
+#endif
 #define AI_KEY_LEN 32
 #define AI_RANDOM_LEN 32
 #define AI_IV_LEN 16
