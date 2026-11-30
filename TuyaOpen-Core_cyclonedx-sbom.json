@@ -1,0 +1,379 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:dd548444-26e0-45e1-9627-d10c6a54362c",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-10-28T14:21:04+08:00",
+    "authors": [
+      {
+        "name": "Hangzhou Tuya Information Technology Co., Ltd.",
+        "email": "sec@tuya.com"
+      }
+    ],
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "TuyaOpen-Core-SBOM-Generator",
+          "version": "1.0.0",
+          "publisher": "TuyaOpen"
+        }
+      ]
+    },
+    "component": {
+      "type": "library",
+      "name": "tuyaopen-core",
+      "version": "0.0.1",
+      "bom-ref": "sdk:tuya:tuyaopen-core@0.0.1",
+      "manufacturer": {
+        "name": "Hangzhou Tuya Information Technology Co., Ltd.",
+        "url": [
+          "https://www.tuya.com"
+        ],
+        "contact": [
+          {
+            "name": "Security Team",
+            "email": "sec@tuya.com"
+          }
+        ]
+      },
+      "description": "TuyaOpen Core C SDK",
+      "licenses": [
+        {
+          "license": {
+            "name": "Proprietary"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "911907294f3ee0518b6385eba82917603920bac2f819b2f0d5e721eedc4a0cab"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "sdk-source-tree-excluding-vcs-and-build"
+        },
+        {
+          "name": "sbom:component-scope",
+          "value": "SDK link-time third-party components; test-only, example-only and host-provided libraries excluded; Linux-port littlefs/bluez_inc and modified pjproject/KCP excluded by project decision"
+        },
+        {
+          "name": "sbom:operating-system-scope",
+          "value": "Not bundled. The host OS/RTOS (Linux, ESP-IDF, TuyaOS) is provided by the platform and is declared by the firmware/product SBOM."
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "backoffalgorithm",
+      "version": "1.3.0",
+      "supplier": {
+        "name": "Amazon Web Services",
+        "url": [
+          "https://github.com/FreeRTOS/backoffAlgorithm"
+        ]
+      },
+      "purl": "pkg:github/FreeRTOS/backoffAlgorithm@1.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a0a3fd697f27faa0e3b0c15ad4f66d22ae46b6095af3ee788337eea7ecc89579"
+        }
+      ],
+      "bom-ref": "pkg:github/FreeRTOS/backoffAlgorithm@1.3.0",
+      "description": "Exponential backoff algorithm for retry logic",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/FreeRTOS/backoffAlgorithm"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "upstream-release-package"
+        },
+        {
+          "name": "sbom:upstream-url",
+          "value": "https://github.com/FreeRTOS/backoffAlgorithm/archive/refs/tags/v1.3.0.tar.gz"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cjson",
+      "version": "1.7.18",
+      "supplier": {
+        "name": "Dave Gamble",
+        "url": [
+          "https://github.com/DaveGamble/cJSON"
+        ]
+      },
+      "purl": "pkg:github/DaveGamble/cJSON@1.7.18",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5"
+        }
+      ],
+      "bom-ref": "pkg:github/DaveGamble/cJSON@1.7.18",
+      "description": "Ultralightweight JSON parser in ANSI C",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/DaveGamble/cJSON"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "upstream-release-package"
+        },
+        {
+          "name": "sbom:upstream-url",
+          "value": "https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "corehttp",
+      "version": "3.1.3",
+      "supplier": {
+        "name": "Amazon Web Services",
+        "url": [
+          "https://github.com/FreeRTOS/coreHTTP"
+        ]
+      },
+      "purl": "pkg:github/FreeRTOS/coreHTTP@3.1.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "314e0d521f9650ce5fa288a479b52e25117c7d16ae888d1d8bb1ff0d2c0b570d"
+        }
+      ],
+      "bom-ref": "pkg:github/FreeRTOS/coreHTTP@3.1.3",
+      "description": "Client implementation of the HTTP/1.1 specification",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/FreeRTOS/coreHTTP"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "upstream-release-package"
+        },
+        {
+          "name": "sbom:upstream-url",
+          "value": "https://github.com/FreeRTOS/coreHTTP/archive/refs/tags/v3.1.3.tar.gz"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "coremqtt",
+      "version": "2.3.1",
+      "supplier": {
+        "name": "Amazon Web Services",
+        "url": [
+          "https://github.com/FreeRTOS/coreMQTT"
+        ]
+      },
+      "purl": "pkg:github/FreeRTOS/coreMQTT@2.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b8e95044e6ef8381610949b7fe546c5ddf4e52989ce9938209d5dd5f3371b5d7"
+        }
+      ],
+      "bom-ref": "pkg:github/FreeRTOS/coreMQTT@2.3.1",
+      "description": "Client implementation of the MQTT 3.1.1 specification",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/FreeRTOS/coreMQTT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "upstream-release-package"
+        },
+        {
+          "name": "sbom:upstream-url",
+          "value": "https://github.com/FreeRTOS/coreMQTT/archive/refs/tags/v2.3.1.tar.gz"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "llhttp",
+      "version": "9.3.1",
+      "supplier": {
+        "name": "llhttp contributors",
+        "url": [
+          "https://github.com/nodejs/llhttp"
+        ]
+      },
+      "purl": "pkg:github/nodejs/llhttp@9.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c14a93f287d3dbd6580d08af968294f8bcc61e1e1e3c34301549d00f3cf09365"
+        }
+      ],
+      "bom-ref": "pkg:github/nodejs/llhttp@9.3.1",
+      "description": "HTTP request/response parser used by coreHTTP",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/nodejs/llhttp"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "upstream-release-package"
+        },
+        {
+          "name": "sbom:upstream-url",
+          "value": "https://github.com/nodejs/llhttp/archive/refs/tags/release%2Fv9.3.1.tar.gz"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "mbedtls",
+      "version": "3.1.0",
+      "supplier": {
+        "name": "The Mbed TLS Contributors",
+        "url": [
+          "https://github.com/Mbed-TLS/mbedtls"
+        ]
+      },
+      "purl": "pkg:github/Mbed-TLS/mbedtls@3.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b02df6f68dd1537e115a8497d5c173dc71edc55ad084756e57a30f951b725acd"
+        }
+      ],
+      "bom-ref": "pkg:github/Mbed-TLS/mbedtls@3.1.0",
+      "description": "TLS and cryptography library",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Mbed-TLS/mbedtls"
+        }
+      ],
+      "properties": [
+        {
+          "name": "sbom:hash-scope",
+          "value": "upstream-release-package"
+        },
+        {
+          "name": "sbom:upstream-url",
+          "value": "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.1.0.tar.gz"
+        },
+        {
+          "name": "sbom:build-condition",
+          "value": "CONFIG_ENABLE_PLATFORM_MBEDTLS=n"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "sdk:tuya:tuyaopen-core@0.0.1",
+      "dependsOn": [
+        "pkg:github/Mbed-TLS/mbedtls@3.1.0",
+        "pkg:github/DaveGamble/cJSON@1.7.18",
+        "pkg:github/FreeRTOS/coreHTTP@3.1.3",
+        "pkg:github/FreeRTOS/coreMQTT@2.3.1",
+        "pkg:github/FreeRTOS/backoffAlgorithm@1.3.0"
+      ]
+    },
+    {
+      "ref": "pkg:github/FreeRTOS/backoffAlgorithm@1.3.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:github/DaveGamble/cJSON@1.7.18",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:github/FreeRTOS/coreHTTP@3.1.3",
+      "dependsOn": [
+        "pkg:github/nodejs/llhttp@9.3.1"
+      ]
+    },
+    {
+      "ref": "pkg:github/FreeRTOS/coreMQTT@2.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:github/nodejs/llhttp@9.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:github/Mbed-TLS/mbedtls@3.1.0",
+      "dependsOn": []
+    }
+  ],
+  "properties": [
+    {
+      "name": "sbom:revision:v1",
+      "value": "{\"serialNumber\": \"urn:uuid:dd548444-26e0-45e1-9627-d10c6a54362c\", \"timestamp\": \"2026-10-28T14:21:04+08:00\", \"change\": \"initial SBOM generation\"}"
+    }
+  ]
+}
