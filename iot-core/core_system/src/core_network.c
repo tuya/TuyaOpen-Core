@@ -716,7 +716,14 @@ OPERATE_RET core_net_set_timeout(const int fd, const int ms_timeout, const TUYA_
         return -3000 + fd;
     }
 
+#ifdef CORE_NET_TIMEOUT_INT_MS
+    if (ms_timeout < 0) {
+        return OPRT_INVALID_PARM;
+    }
+    int timeout = ms_timeout;
+#else
     struct timeval timeout = {ms_timeout / 1000, (ms_timeout % 1000) * 1000};
+#endif
     int optname = ((type == TRANS_RECV) ? SO_RCVTIMEO : SO_SNDTIMEO);
 
     return core_net_setsockopt(fd, SOL_SOCKET, optname, (const char *)&timeout, sizeof(timeout));
@@ -870,6 +877,9 @@ OPERATE_RET core_net_set_keepalive(int fd, const BOOL_T alive, const uint32_t id
     int ret = 0;
 
     ret |= core_net_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&keepalive, sizeof(keepalive));
+#ifdef CORE_NET_KEEPALIVE_DEFAULT_TIMING
+    return ret;
+#endif
     ret |= core_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (void *)&keepidle, sizeof(keepidle));
     ret |= core_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (void *)&keepinterval, sizeof(keepinterval));
     ret |= core_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (void *)&keepcount, sizeof(keepcount));

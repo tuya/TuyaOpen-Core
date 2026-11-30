@@ -50,6 +50,16 @@
  */
 #define CORE_NET_O_NONBLOCK 1
 
+/* JieLi exports the configuration of its prebuilt lwIP library. */
+#if defined(PLATFORM_JIELI) && PLATFORM_JIELI
+#if defined(LWIP_SO_SNDRCVTIMEO_NONSTANDARD) && LWIP_SO_SNDRCVTIMEO_NONSTANDARD
+#define CORE_NET_TIMEOUT_INT_MS 1
+#endif
+#if defined(LWIP_TCP_KEEPALIVE) && !LWIP_TCP_KEEPALIVE
+#define CORE_NET_KEEPALIVE_DEFAULT_TIMING 1
+#endif
+#endif
+
 #endif
 
 #define CORE_NET_NATIVE_FD_SET(fds) ((fd_set *)(fds))
