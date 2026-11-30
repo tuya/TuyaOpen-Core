@@ -291,6 +291,16 @@ OPERATE_RET tuya_ai_audio_input_s(CHAR_T *scode, UINT64_T timestamp, UINT64_T pt
     return rt;
 }
 
+OPERATE_RET tuya_ai_image_input_s(CHAR_T *scode, UINT64_T timestamp, BYTE_T *data, UINT_T len, UINT_T total_len)
+{
+    if (!tuya_ai_input_is_started_s(scode)) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    AI_BIZ_HD_T biz = {0};
+    biz.image.timestamp = timestamp;
+    return tuya_ai_agent_upload_stream(scode, AI_PT_IMAGE, &biz, (CHAR_T *)data, len, total_len);
+}
+
 OPERATE_RET tuya_ai_text_input_s(CHAR_T *scode, BYTE_T *data, UINT_T len, UINT_T total_len)
 {
     if (!tuya_ai_input_is_started_s(scode)) {

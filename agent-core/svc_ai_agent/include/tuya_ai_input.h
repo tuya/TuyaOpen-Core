@@ -108,6 +108,20 @@ OPERATE_RET tuya_ai_audio_input_s(CHAR_T *scode, UINT64_T timestamp, UINT64_T pt
 #define tuya_ai_audio_input(timestamp, pts, data, len, total_len) tuya_ai_audio_input_s(tuya_ai_agent_get_scode(NULL), timestamp, pts, data, len, total_len)
 
 /**
+ * @brief ai image input
+ *
+ * @param[in] scode solution code
+ * @param[in] timestamp image timestamp
+ * @param[in] data image data
+ * @param[in] len image data length
+ * @param[in] total_len image total length
+ *
+ * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
+ */
+OPERATE_RET tuya_ai_image_input_s(CHAR_T *scode, UINT64_T timestamp, BYTE_T *data, UINT_T len, UINT_T total_len);
+#define tuya_ai_image_input(timestamp, data, len, total_len) tuya_ai_image_input_s(tuya_ai_agent_get_scode(NULL), timestamp, data, len, total_len)
+
+/**
  * @brief ai text input
  *
  * @param[in] scode solution code
