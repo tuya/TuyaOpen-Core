@@ -716,7 +716,14 @@ OPERATE_RET core_net_set_timeout(const int fd, const int ms_timeout, const TUYA_
         return -3000 + fd;
     }
 
+#ifdef CORE_NET_TIMEOUT_INT_MS
+    if (ms_timeout < 0) {
+        return OPRT_INVALID_PARM;
+    }
+    int timeout = ms_timeout;
+#else
     struct timeval timeout = {ms_timeout / 1000, (ms_timeout % 1000) * 1000};
+#endif
     int optname = ((type == TRANS_RECV) ? SO_RCVTIMEO : SO_SNDTIMEO);
 
     return core_net_setsockopt(fd, SOL_SOCKET, optname, (const char *)&timeout, sizeof(timeout));
@@ -850,11 +857,9 @@ OPERATE_RET core_net_gethostbyname(const char *domain, TUYA_IP_ADDR_T *addr)
  * @param[in] intr: keep interval option, the probe time interval.
  * @param[in] cnt: keep count option, probe count.
  *
- * @note This API is used to set keepalive option of socket fd to monitor the
- * connection.
+ * @note Best-effort: logs a warning and returns OPRT_OK on option failure.
  *
- * @return OPRT_OK on success. Others on error, please refer to
- * tuya_error_code.h
+ * @return OPRT_OK on success or option failure. Negative on invalid fd.
  */
 OPERATE_RET core_net_set_keepalive(int fd, const BOOL_T alive, const uint32_t idle, const uint32_t intr,
                                   const uint32_t cnt)
@@ -873,8 +878,11 @@ OPERATE_RET core_net_set_keepalive(int fd, const BOOL_T alive, const uint32_t id
     ret |= core_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (void *)&keepidle, sizeof(keepidle));
     ret |= core_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (void *)&keepinterval, sizeof(keepinterval));
     ret |= core_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (void *)&keepcount, sizeof(keepcount));
+    if (ret != 0) {
+        PR_WARN("set keepalive failed, fd:%d ret:%d errno:%d", fd, ret, core_net_get_errno());
+    }
 
-    return ret;
+    return OPRT_OK;
 }
 
 /**

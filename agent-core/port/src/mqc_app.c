@@ -117,9 +117,16 @@ OPERATE_RET mqc_app_unregister_cb(uint32_t mq_pro, mqc_protocol_handler_cb handl
 OPERATE_RET mqc_send_custom_mqtt_msg(IN CONST uint32_t protocol, IN CONST uint8_t *p_data)
 {
     tuya_iot_client_t *client = tuya_iot_client_get();
-    tuya_mqtt_protocol_data_publish(&client->mqctx, protocol, p_data, strlen((const char *)p_data));
+    if (client == NULL || p_data == NULL) {
+        return OPRT_INVALID_PARM;
+    }
 
-    return OPRT_OK;
+    size_t len = strlen((const char *)p_data);
+    if (protocol > UINT16_MAX || len > UINT16_MAX) {
+        return OPRT_INVALID_PARM;
+    }
+
+    return tuya_mqtt_protocol_data_publish(&client->mqctx, (uint16_t)protocol, p_data, (uint16_t)len);
 }
 
 OPERATE_RET __linkage_get(IN LINKAGE_CFG_E cfg, OUT VOID *data)
