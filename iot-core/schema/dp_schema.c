@@ -1228,7 +1228,7 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
             PR_DEBUG("dpnode NULL");
             break;
         }
-        if (T_OBJ == dpnode->desc.type && PV_STAT_CLOUD == dpnode->pv_stat) {
+        if (T_OBJ != dpnode->desc.type || PV_STAT_CLOUD == dpnode->pv_stat) {
             continue;
         }
         if (dpvaild->num < dp_stat_local_num) {
@@ -1240,6 +1240,7 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
     if (length == 0) {
         PR_DEBUG("Nothing To Pack");
         cJSON_Delete(cjson);
+        core_free(dpvaild);
         return OPRT_SVC_DP_ID_NOT_FOUND;
     }
     char *jsonstr = cJSON_PrintUnformatted(cjson);
@@ -1315,6 +1316,9 @@ char *dp_obj_dump_all_json(char *devid, int flags)
         if (dpnode == NULL) {
             PR_DEBUG("dpnode NULL");
             break;
+        }
+        if (T_OBJ != dpnode->desc.type) {
+            continue;
         }
         if (DP_DUMP_STAT_LOCAL_FLAG & flags) {
             if (T_OBJ == dpnode->desc.type && PV_STAT_CLOUD == dpnode->pv_stat) {
