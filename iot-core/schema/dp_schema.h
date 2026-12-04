@@ -38,6 +38,9 @@ typedef uint8_t dp_prop_tp_t;
 #define PROP_ENUM   3
 #define PROP_BITMAP 4
 
+/* non-object DPs (raw/file) have no property type; keep them out of PROP_BOOL (0) */
+#define PROP_INVALID 0xFF
+
 /**
  * @brief tuya sdk dp cmd type
  */
