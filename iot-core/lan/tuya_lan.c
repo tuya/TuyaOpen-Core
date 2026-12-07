@@ -897,7 +897,6 @@ static void lan_protocol_process(lan_mgr_t *lan, lan_session_t *session, lpv35_f
             goto FRM_QRY_STAT_ERR;
         }
         char *tmp_data = tuya_iot_dp_obj_dump(lan->iot_client, NULL, DP_APPEND_HEADER_FLAG);
-        PR_DEBUG("dpobj str %s", tmp_data);
         if (NULL == tmp_data) {
             PR_DEBUG("nothing to report");
             lan_send(session, frame->sequence, frame->type, 1, (uint8_t *)"json obj data unvalid",
