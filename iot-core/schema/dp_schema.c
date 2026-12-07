@@ -400,7 +400,11 @@ int dp_data_recv_parse(dp_recv_msg_t *msg, dp_recv_cb_t dp_recv_cb)
             PR_ERR("DP ID %d Invalid", atoi(item->string));
             continue;
         }
-        if (T_RAW == dpnode->desc.type && cJSON_String == item->type) { // raw dp process
+        if (T_RAW == dpnode->desc.type) { // raw dp process
+            if (cJSON_String != item->type) {
+                PR_WARN("raw dp %d expects string value, got type %d", dpnode->desc.id, item->type);
+                continue;
+            }
             // dp_raw_t
             if (NULL == item->valuestring) {
                 continue;
@@ -437,6 +441,16 @@ int dp_data_recv_parse(dp_recv_msg_t *msg, dp_recv_cb_t dp_recv_cb)
             }
             core_free(dpraw);
             continue;
+        }
+
+        // Only object DPs are collected into dpobj; dpscnt counts these only.
+        if (T_OBJ != dpnode->desc.type) {
+            PR_WARN("dp %d type %d is not object, ignore", dpnode->desc.id, dpnode->desc.type);
+            continue;
+        }
+        if (NULL == dpobj || i >= dpscnt) {
+            PR_ERR("dpobj overflow guard: dpobj=%p, i=%d, dpscnt=%d", dpobj, i, dpscnt);
+            break;
         }
 
         dpnode->pv_stat = PV_STAT_LOCAL;
@@ -1214,7 +1228,7 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
             PR_DEBUG("dpnode NULL");
             break;
         }
-        if (T_OBJ == dpnode->desc.type && PV_STAT_CLOUD == dpnode->pv_stat) {
+        if (T_OBJ != dpnode->desc.type || PV_STAT_CLOUD == dpnode->pv_stat) {
             continue;
         }
         if (dpvaild->num < dp_stat_local_num) {
@@ -1226,6 +1240,7 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
     if (length == 0) {
         PR_DEBUG("Nothing To Pack");
         cJSON_Delete(cjson);
+        core_free(dpvaild);
         return OPRT_SVC_DP_ID_NOT_FOUND;
     }
     char *jsonstr = cJSON_PrintUnformatted(cjson);
@@ -1301,6 +1316,9 @@ char *dp_obj_dump_all_json(char *devid, int flags)
         if (dpnode == NULL) {
             PR_DEBUG("dpnode NULL");
             break;
+        }
+        if (T_OBJ != dpnode->desc.type) {
+            continue;
         }
         if (DP_DUMP_STAT_LOCAL_FLAG & flags) {
             if (T_OBJ == dpnode->desc.type && PV_STAT_CLOUD == dpnode->pv_stat) {
@@ -1500,6 +1518,7 @@ static OPERATE_RET dp_node_parse(char *schema_json, dp_node_pos_t *nodepos, uint
                 } else {
                     dp_desc->type = T_FILE;
                 }
+                dp_desc->prop_tp = PROP_INVALID;
                 cJSON_Delete(cjson);
                 continue;
             }
