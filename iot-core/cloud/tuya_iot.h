@@ -196,6 +196,7 @@ typedef struct {
     char localkey[MAX_LENGTH_LOCALKEY + 1];
     char schemaId[MAX_LENGTH_SCHEMA_ID + 1];
     char timezone[MAX_LENGTH_TIMEZONE + 1];
+    char productkey[MAX_LENGTH_PRODUCT_ID + 1];
     bool resetFactory;
     int capability;
 } tuya_activated_data_t;
@@ -230,6 +231,7 @@ struct tuya_iot_client_handle {
     uint8_t state;
     uint8_t nextstate;
     bool is_activated;
+    tuya_reset_type_t reset_type;
     /** device manage */
     dp_schema_t *schema;
 };
