@@ -80,10 +80,13 @@ typedef enum {
     STATE_MQTT_RECONNECT,
     STATE_MQTT_YIELD,
     STATE_RESTART,
+    STATE_UNBINDING,
     STATE_RESET,
     STATE_STOP,
     STATE_EXIT,
 } tuya_run_state_t;
+
+#define UNBIND_WAIT_NET_SEC (10)
 
 static tuya_iot_client_t *s_iot_client_solo;
 
@@ -139,6 +142,12 @@ static int activate_json_string_parse(const char *str, tuya_activated_data_t *ou
     if (cJSON_IsString(stdTimeZone)) {
         strncpy(out->timezone, stdTimeZone->valuestring, sizeof(out->timezone) - 1);
         out->timezone[sizeof(out->timezone) - 1] = '\0';
+    }
+
+    cJSON *product_key = cJSON_GetObjectItem(root, "productKey");
+    if (cJSON_IsString(product_key)) {
+        strncpy(out->productkey, product_key->valuestring, sizeof(out->productkey) - 1);
+        out->productkey[sizeof(out->productkey) - 1] = '\0';
     }
 
 __exit:
@@ -201,6 +210,96 @@ static int activated_data_read(const char *storage_key, tuya_activated_data_t *o
     return rt;
 }
 
+static inline bool is_pid_changed(const tuya_iot_client_t *client)
+{
+    return client->activate.productkey[0] != '\0' &&
+           strcmp(client->activate.productkey, client->config.productkey) != 0;
+}
+
+static void schedule_reset(tuya_iot_client_t *client, tuya_reset_type_t type)
+{
+    client->reset_type = type;
+    client->event.id = TUYA_EVENT_RESET;
+    client->event.type = TUYA_DATE_TYPE_INTEGER;
+    client->event.value.asInteger = type;
+    iot_dispatch_event(client);
+    client->nextstate = STATE_RESET;
+}
+
+static void devid_cache_clear(const tuya_iot_client_t *client)
+{
+    char key[MAX_LENGTH_UUID + 7];
+    snprintf(key, sizeof(key), "%s.devid", client->config.storage_namespace);
+    core_kv_del(key);
+}
+
+static void devid_cache_save(const tuya_iot_client_t *client)
+{
+    if (!client->is_activated || client->activate.devid[0] == '\0' || client->config.productkey == NULL ||
+        client->config.productkey[0] == '\0') {
+        return;
+    }
+
+    char key[MAX_LENGTH_UUID + 7];
+    char val[MAX_LENGTH_DEVICE_ID + MAX_LENGTH_PRODUCT_ID + 32];
+    int len = snprintf(val, sizeof(val), "{\"devId\":\"%s\",\"productKey\":\"%s\"}", client->activate.devid,
+                       client->config.productkey);
+    if (len <= 0 || (size_t)len >= sizeof(val)) {
+        return;
+    }
+
+    snprintf(key, sizeof(key), "%s.devid", client->config.storage_namespace);
+    core_kv_set(key, (const uint8_t *)val, (size_t)len);
+}
+
+static bool devid_cache_load(const tuya_iot_client_t *client, char *out_devid, size_t out_size)
+{
+    char key[MAX_LENGTH_UUID + 7];
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    cJSON *root = NULL;
+    bool matched = false;
+
+    snprintf(key, sizeof(key), "%s.devid", client->config.storage_namespace);
+    if (OPRT_OK != core_kv_get(key, &raw, &raw_len) || NULL == raw || 0 == raw_len) {
+        goto cleanup;
+    }
+
+    root = cJSON_ParseWithLength((const char *)raw, raw_len);
+    cJSON *j_devid = cJSON_GetObjectItemCaseSensitive(root, "devId");
+    cJSON *j_pid = cJSON_GetObjectItemCaseSensitive(root, "productKey");
+    if (!cJSON_IsString(j_devid) || !cJSON_IsString(j_pid) || j_devid->valuestring[0] == '\0') {
+        PR_WARN("Legacy or invalid %s cache ignored and cleared", key);
+        goto cleanup;
+    }
+
+    if (strcmp(j_pid->valuestring, client->config.productkey) != 0) {
+        PR_WARN("Cached devId productKey changed (%s -> %s), discard", j_pid->valuestring, client->config.productkey);
+        goto cleanup;
+    }
+
+    size_t devid_len = strlen(j_devid->valuestring);
+    if (devid_len >= out_size) {
+        PR_WARN("Cached devId length invalid (%u), discard", (unsigned int)devid_len);
+        goto cleanup;
+    }
+
+    memcpy(out_devid, j_devid->valuestring, devid_len + 1);
+    matched = true;
+
+cleanup:
+    if (!matched && NULL != raw) {
+        core_kv_del(key);
+    }
+    if (NULL != root) {
+        cJSON_Delete(root);
+    }
+    if (NULL != raw) {
+        core_free(raw);
+    }
+    return matched;
+}
+
 static int activate_response_parse(atop_base_response_t *response)
 {
     if (response->success != true || response->result == NULL) {
@@ -236,7 +335,14 @@ static int activate_response_parse(atop_base_response_t *response)
         return OPRT_KVS_WR_FAIL;
     }
 
-    // activate info save
+    // activate info save (embed current productKey so PID changes across reflash are detectable)
+    if (client->config.productkey != NULL && client->config.productkey[0] != '\0') {
+        cJSON_DeleteItemFromObject(result_root, "productKey");
+        if (NULL == cJSON_AddStringToObject(result_root, "productKey", client->config.productkey)) {
+            PR_ERR("add productKey to activate data failed");
+            return OPRT_MALLOC_FAILED;
+        }
+    }
     char *result_string = cJSON_PrintUnformatted(result_root);
     if (result_string == NULL) {
         PR_ERR("print activate data failed");
@@ -251,24 +357,17 @@ static int activate_response_parse(atop_base_response_t *response)
         return OPRT_KVS_WR_FAIL;
     }
 
+    /* Activation succeeded; drop the one-shot devId cache so stale data does not linger. */
+    devid_cache_clear(client);
+
     return OPRT_OK;
 }
 
 static int client_activate_process(tuya_iot_client_t *client, const char *token)
 {
-    /* Try to read the already exist devId */
-    char devid_key[MAX_LENGTH_UUID + 7];
+    /* Try to read the already exist devId (reused only when cached productKey matches). */
     char devid_cache[MAX_LENGTH_DEVICE_ID + 1] = {0};
-    size_t devid_len = 0;
-    bool exist_devid = false;
-    char *devid_vaule = NULL;
-
-    snprintf(devid_key, sizeof devid_key, "%s.devid", client->config.storage_namespace);
-    if (core_kv_get(devid_key, (uint8_t **)&devid_vaule, &devid_len) == OPRT_OK) {
-        memcpy(devid_cache, devid_vaule, devid_len);
-        core_free((uint8_t *)devid_vaule);
-        exist_devid = true;
-    }
+    bool exist_devid = devid_cache_load(client, devid_cache, sizeof(devid_cache));
 
     /* acvitive request instantiate construct */
     tuya_activite_request_t activite_request = {.token = (const char *)token,
@@ -350,21 +449,10 @@ static void mqtt_service_reset_cmd_on(tuya_protocol_event_t *ev)
 
     PR_WARN("Reset id:%s", gw_id->valuestring);
 
-    /* DP event send */
-    client->event.id = TUYA_EVENT_RESET;
-    client->event.type = TUYA_DATE_TYPE_INTEGER;
-
     cJSON *type = cJSON_GetObjectItem(ev->root_json, "type");
-    if (cJSON_IsString(type) && strcmp(type->valuestring, "reset_factory") == 0) {
-        PR_DEBUG("cmd is reset factory, ungister");
-        client->event.value.asInteger = TUYA_RESET_TYPE_REMOTE_FACTORY;
-    } else {
-        PR_DEBUG("unactive");
-        client->event.value.asInteger = TUYA_RESET_TYPE_REMOTE_UNACTIVE;
-    }
-    iot_dispatch_event(client);
-
-    client->nextstate = STATE_RESET;
+    bool is_factory = cJSON_IsString(type) && (strcmp(type->valuestring, "reset_factory") == 0);
+    PR_DEBUG("%s", is_factory ? "cmd is reset factory, ungister" : "unactive");
+    schedule_reset(client, is_factory ? TUYA_RESET_TYPE_REMOTE_FACTORY : TUYA_RESET_TYPE_REMOTE_UNACTIVE);
     PR_INFO("STATE_RESET...");
 }
 
@@ -493,21 +581,13 @@ static void mqtt_client_unbind_on(void *context, void *user_data)
     DEV_SYNC_STATUS_E p_status = DEV_STATUS_UNKNOWN;
     int ret = 0;
 
-    /* Reset activated data */
-    client->nextstate = STATE_RESET;
-
-    /* DP event send */
-    client->event.id = TUYA_EVENT_RESET;
-    client->event.type = TUYA_DATE_TYPE_INTEGER;
-    client->event.value.asInteger = TUYA_RESET_TYPE_REMOTE_UNACTIVE;
-
-    /* Ubind event sync */
+    /* Unbind event sync */
+    tuya_reset_type_t reset_type = TUYA_RESET_TYPE_REMOTE_UNACTIVE;
     ret = atop_service_sync_check(client->activate.devid, client->activate.seckey, &p_status);
     if (ret == OPRT_OK && p_status == DEV_STATUS_RESET_FACTORY) {
-        client->event.value.asInteger = TUYA_RESET_TYPE_REMOTE_FACTORY;
+        reset_type = TUYA_RESET_TYPE_REMOTE_FACTORY;
     }
-
-    iot_dispatch_event(client);
+    schedule_reset(client, reset_type);
 }
 
 static void check_auto_upgrade_timeout_on(TIMER_ID timer, void *user_data)
@@ -588,6 +668,48 @@ static int run_state_restart(tuya_iot_client_t *client)
     return OPRT_OK;
 }
 
+static void try_cloud_unbind(tuya_iot_client_t *client)
+{
+    tuya_endpoint_t *ep = (tuya_endpoint_t *)tuya_endpoint_get();
+    if (OPRT_OK != tuya_endpoint_cert_get(ep) || OPRT_OK != tuya_endpoint_domain_get(ep)) {
+        PR_WARN("Endpoint unavailable for cloud unbind (pid=%s), skip.", client->activate.productkey);
+        return;
+    }
+
+    int rt = atop_service_client_reset(client->activate.devid, client->activate.seckey);
+    PR_WARN("Cloud unbind (pid=%s) -> %d.", client->activate.productkey, rt);
+}
+
+static void run_state_unbinding(tuya_iot_client_t *client)
+{
+    bool net_ready = false;
+
+    if (client->config.network_check != NULL) {
+        for (int i = 0; i < UNBIND_WAIT_NET_SEC && client->nextstate == STATE_UNBINDING; i++) {
+            if (client->config.network_check()) {
+                net_ready = true;
+                break;
+            }
+            core_system_sleep(1000);
+        }
+        if (!net_ready && client->nextstate == STATE_UNBINDING) {
+            net_ready = client->config.network_check();
+        }
+    }
+
+    if (client->nextstate != STATE_UNBINDING) {
+        return;
+    }
+
+    if (net_ready) {
+        try_cloud_unbind(client);
+    } else {
+        PR_WARN("Network unavailable for cloud unbind (pid=%s), skip.", client->activate.productkey);
+    }
+
+    schedule_reset(client, TUYA_RESET_TYPE_FACTORY);
+}
+
 static int run_state_reset(tuya_iot_client_t *client)
 {
     PR_WARN("CLIENT RESET...");
@@ -600,10 +722,14 @@ static int run_state_reset(tuya_iot_client_t *client)
 
     tuya_mqtt_destory(&client->mqctx);
 
-    /* Save devId */
-    char devid_key[32];
-    snprintf(devid_key, sizeof devid_key, "%s.devid", client->config.storage_namespace);
-    core_kv_set((const char *)devid_key, (const uint8_t *)client->activate.devid, strlen(client->activate.devid));
+    /* Only preserve devId (bound to current productKey) on non-factory unbind;
+     * factory/data resets clear any cached devId so re-activation starts clean. */
+    if (client->reset_type == TUYA_RESET_TYPE_REMOTE_UNACTIVE ||
+        client->reset_type == TUYA_RESET_TYPE_LOCAL_UNACTIVE) {
+        devid_cache_save(client);
+    } else {
+        devid_cache_clear(client);
+    }
 
     core_event_publish(EVENT_RESET, client);
     tuya_dev_evt_notify(DEV_EVT_RESET, ACTION_AFTER, NULL);
@@ -666,7 +792,10 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
     /* Try to read the local activation data.
      * If the reading is successful, the device has been activated. */
     if (activated_data_read(client->config.storage_namespace, &client->activate) == OPRT_OK) {
-        if (NULL != (client->schema = schema_instance_create(client->activate.devid, client->activate.schemaId))) {
+        if (is_pid_changed(client)) {
+            PR_WARN("ProductKey changed (%s -> %s), will unbind old device and reset.", client->activate.productkey,
+                    client->config.productkey);
+        } else if (NULL != (client->schema = schema_instance_create(client->activate.devid, client->activate.schemaId))) {
             client->is_activated = true;
         }
     }
@@ -798,11 +927,7 @@ int tuya_iot_reset(tuya_iot_client_t *client)
         ret = matop_service_client_reset(&client->matop);
     }
 
-    client->event.id = TUYA_EVENT_RESET;
-    client->event.type = TUYA_DATE_TYPE_INTEGER;
-    client->event.value.asInteger = TUYA_RESET_TYPE_FACTORY;
-    iot_dispatch_event(client);
-    client->nextstate = STATE_RESET;
+    schedule_reset(client, TUYA_RESET_TYPE_FACTORY);
 
     if (client->state == STATE_TOKEN_PENDING) {
         client->token_get.result = OPRT_COM_ERROR;
@@ -939,7 +1064,10 @@ int tuya_iot_yield(tuya_iot_client_t *client)
 
     case STATE_START:
         PR_DEBUG("STATE_START");
-        if (client->is_activated) {
+        if (is_pid_changed(client)) {
+            client->nextstate = STATE_UNBINDING;
+            client->status = TUYA_STATUS_UNCONNECT_ROUTER;
+        } else if (client->is_activated) {
             client->nextstate = STATE_NETWORK_CHECK;
             client->status = TUYA_STATUS_UNCONNECT_ROUTER;
         } else {
@@ -1046,10 +1174,12 @@ int tuya_iot_yield(tuya_iot_client_t *client)
 
         /* Read and parse activate data */
         if (activated_data_read(client->config.storage_namespace, &client->activate) != OPRT_OK) {
+            client->reset_type = TUYA_RESET_TYPE_FACTORY;
             client->nextstate = STATE_RESET;
             break;
         }
         if (NULL == (client->schema = schema_instance_create(client->activate.devid, client->activate.schemaId))) {
+            client->reset_type = TUYA_RESET_TYPE_FACTORY;
             client->nextstate = STATE_RESET;
             break;
         }
@@ -1130,6 +1260,10 @@ int tuya_iot_yield(tuya_iot_client_t *client)
         client->nextstate = STATE_START;
         break;
 
+    case STATE_UNBINDING:
+        run_state_unbinding(client);
+        break;
+
     case STATE_RESET:
         run_state_reset(client);
         client->nextstate = STATE_RESTART;
@@ -1177,7 +1311,7 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
 {
     PR_WARN("Activated data remove...");
 
-    if (client->is_activated != true) {
+    if (!client->is_activated && !is_pid_changed(client)) {
         return OPRT_COM_ERROR;
     }
 
@@ -1190,6 +1324,10 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
     dp_schema_delete(client->activate.devid);
     core_kv_del((const char *)(client->activate.schemaId));
     core_kv_del((const char *)(client->config.storage_namespace));
+    char version_key[MAX_LENGTH_UUID + 5];
+    snprintf(version_key, sizeof(version_key), "%s.ver", client->config.storage_namespace);
+    core_kv_del(version_key);
+    memset(&client->activate, 0, sizeof(client->activate));
     tuya_endpoint_remove();
     PR_INFO("Activated data remove successed");
 
