@@ -148,6 +148,8 @@ static int activate_json_string_parse(const char *str, tuya_activated_data_t *ou
     if (cJSON_IsString(product_key)) {
         strncpy(out->productkey, product_key->valuestring, sizeof(out->productkey) - 1);
         out->productkey[sizeof(out->productkey) - 1] = '\0';
+    } else {
+        out->productkey[0] = '\0';
     }
 
 __exit:
@@ -212,7 +214,7 @@ static int activated_data_read(const char *storage_key, tuya_activated_data_t *o
 
 static inline bool is_pid_changed(const tuya_iot_client_t *client)
 {
-    return client->activate.productkey[0] != '\0' &&
+    return client->config.productkey != NULL && client->activate.productkey[0] != '\0' &&
            strcmp(client->activate.productkey, client->config.productkey) != 0;
 }
 
@@ -273,8 +275,9 @@ static bool devid_cache_load(const tuya_iot_client_t *client, char *out_devid, s
         goto cleanup;
     }
 
-    if (strcmp(j_pid->valuestring, client->config.productkey) != 0) {
-        PR_WARN("Cached devId productKey changed (%s -> %s), discard", j_pid->valuestring, client->config.productkey);
+    if (client->config.productkey == NULL || strcmp(j_pid->valuestring, client->config.productkey) != 0) {
+        PR_WARN("Cached devId productKey changed (%s -> %s), discard", j_pid->valuestring,
+                client->config.productkey ? client->config.productkey : "");
         goto cleanup;
     }
 
@@ -682,31 +685,24 @@ static void try_cloud_unbind(tuya_iot_client_t *client)
 
 static void run_state_unbinding(tuya_iot_client_t *client)
 {
-    bool net_ready = false;
+    static uint8_t wait_sec = 0;
 
     if (client->config.network_check != NULL) {
-        for (int i = 0; i < UNBIND_WAIT_NET_SEC && client->nextstate == STATE_UNBINDING; i++) {
-            if (client->config.network_check()) {
-                net_ready = true;
-                break;
-            }
+        if (client->config.network_check()) {
+            wait_sec = 0;
+            try_cloud_unbind(client);
+            schedule_reset(client, TUYA_RESET_TYPE_FACTORY);
+            return;
+        }
+        if (wait_sec < UNBIND_WAIT_NET_SEC) {
+            wait_sec++;
             core_system_sleep(1000);
-        }
-        if (!net_ready && client->nextstate == STATE_UNBINDING) {
-            net_ready = client->config.network_check();
+            return;
         }
     }
 
-    if (client->nextstate != STATE_UNBINDING) {
-        return;
-    }
-
-    if (net_ready) {
-        try_cloud_unbind(client);
-    } else {
-        PR_WARN("Network unavailable for cloud unbind (pid=%s), skip.", client->activate.productkey);
-    }
-
+    wait_sec = 0;
+    PR_WARN("Network unavailable for cloud unbind (pid=%s), skip.", client->activate.productkey);
     schedule_reset(client, TUYA_RESET_TYPE_FACTORY);
 }
 
@@ -795,6 +791,10 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
         if (is_pid_changed(client)) {
             PR_WARN("ProductKey changed (%s -> %s), will unbind old device and reset.", client->activate.productkey,
                     client->config.productkey);
+            /* Keep is_activated true (without loading old schema) so netmgr
+             * connects Wi-Fi for cloud unbind and EVENT_RESET clears netinfo;
+             * STATE_START routes straight to STATE_UNBINDING -> STATE_RESET. */
+            client->is_activated = true;
         } else if (NULL != (client->schema = schema_instance_create(client->activate.devid, client->activate.schemaId))) {
             client->is_activated = true;
         }
@@ -859,7 +859,7 @@ int tuya_iot_start(tuya_iot_client_t *client)
      * listening sockets bind to INADDR_ANY, so this is valid before the link
      * is up. Upstream gets the same effect from the netmgr link-up timer;
      * netmgr is not part of core. A second attempt runs on MQTT connect. */
-    if (client->is_activated) {
+    if (client->is_activated && !is_pid_changed(client)) {
         tuya_lan_enable();
     }
 
@@ -1311,7 +1311,7 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
 {
     PR_WARN("Activated data remove...");
 
-    if (!client->is_activated && !is_pid_changed(client)) {
+    if (client->is_activated != true) {
         return OPRT_COM_ERROR;
     }
 
@@ -1324,7 +1324,7 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
     dp_schema_delete(client->activate.devid);
     core_kv_del((const char *)(client->activate.schemaId));
     core_kv_del((const char *)(client->config.storage_namespace));
-    char version_key[MAX_LENGTH_UUID + 5];
+    char version_key[32];
     snprintf(version_key, sizeof(version_key), "%s.ver", client->config.storage_namespace);
     core_kv_del(version_key);
     memset(&client->activate, 0, sizeof(client->activate));
