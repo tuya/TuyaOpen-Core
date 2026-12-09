@@ -209,7 +209,7 @@ typedef struct {
 
 typedef int (*tuya_token_get_cb_t)(tuya_iot_config_t *config);
 
-#define MAX_TOKEN_GET_NUM 2
+#define MAX_TOKEN_GET_NUM 4
 
 typedef struct {
     int result;

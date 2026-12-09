@@ -830,6 +830,13 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
         return ret;
     }
 #endif /* ENABLE_DEVICE_TIMER */
+
+#if defined(ENABLE_AUTO_ACTIVE) && (ENABLE_AUTO_ACTIVE == 1)
+    ret = tuya_iot_token_get_port_register(client, mqtt_bind_token_get);
+    if (OPRT_OK != ret) {
+        return ret;
+    }
+#endif /* ENABLE_AUTO_ACTIVE */
     s_iot_client_solo = client;
 
     client->state = STATE_IDLE;
@@ -951,6 +958,10 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
     if (client == NULL) {
         return OPRT_INVALID_PARM;
     }
+
+    /* Stop any running direct-MQTT bind worker before tearing down client
+     * resources (config, binding, token semaphore). */
+    mqtt_bind_stop();
 
     tuya_lan_disable();
 
