@@ -435,6 +435,28 @@ int tuya_endpoint_update_auto_region(void)
     return ret;
 }
 
+int tuya_endpoint_auto_region_get(tuya_endpoint_t *endpoint)
+{
+    if (NULL == endpoint) {
+        return OPRT_INVALID_PARM;
+    }
+
+    if (endpoint->cert != NULL) {
+        core_free(endpoint->cert);
+        endpoint->cert = NULL;
+        endpoint->cert_len = 0;
+    }
+
+    char regist_key[MAX_LENGTH_REGIST + 1] = {0};
+    if (endpoint_mgr.regist_key[0] != '\0') {
+        strncpy(regist_key, endpoint_mgr.regist_key, sizeof(regist_key) - 1);
+    } else {
+        strncpy(regist_key, "pro", sizeof(regist_key) - 1);
+    }
+
+    return iotdns_cloud_endpoint_get(NULL, regist_key, endpoint);
+}
+
 /**
  * @brief Retrieves the Tuya endpoint.
  *
