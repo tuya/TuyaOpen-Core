@@ -142,6 +142,8 @@ static int activate_json_string_parse(const char *str, tuya_activated_data_t *ou
     if (cJSON_IsString(stdTimeZone)) {
         strncpy(out->timezone, stdTimeZone->valuestring, sizeof(out->timezone) - 1);
         out->timezone[sizeof(out->timezone) - 1] = '\0';
+    } else {
+        out->timezone[0] = '\0';
     }
 
     cJSON *product_key = cJSON_GetObjectItem(root, "productKey");
@@ -202,14 +204,15 @@ static int activated_data_read(const char *storage_key, tuya_activated_data_t *o
         return rt;
     }
 
-    // Set time zone
-    rt = core_time_set_time_zone(out->timezone);
-    if (OPRT_OK != rt) {
-        PR_ERR("core_time_set_time_zone fail:%d", rt);
+    // Set time zone if present (optional in auto-active responses)
+    if (out->timezone[0] != '\0') {
+        int tz_rt = core_time_set_time_zone(out->timezone);
+        if (OPRT_OK != tz_rt) {
+            PR_WARN("core_time_set_time_zone fail:%d, timezone:%s", tz_rt, out->timezone);
+        }
     }
 
-
-    return rt;
+    return OPRT_OK;
 }
 
 static inline bool is_pid_changed(const tuya_iot_client_t *client)
