@@ -356,12 +356,12 @@ typedef struct {
 } AI_SESSION_NEW_ATTR_T;
 
 typedef struct {
-    CHAR_T *id;
+    CHAR_T id[AI_UUID_V4_LEN + 1];
     AI_STATUS_CODE code;
 } AI_SESSION_CLOSE_ATTR_T;
 
 typedef struct {
-    CHAR_T *id;
+    CHAR_T id[AI_UUID_V4_LEN + 1];
     AI_STATE_CHANGE_CODE code;
     UINT_T user_len;
     BYTE_T *user_data;

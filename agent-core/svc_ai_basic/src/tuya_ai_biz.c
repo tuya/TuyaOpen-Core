@@ -46,7 +46,7 @@
 #define AI_PARAMS_FIELD_FILE  3
 
 typedef struct {
-    CHAR_T           id[AI_UUID_V4_LEN];
+    CHAR_T           id[AI_UUID_V4_LEN + 1];
     AI_SESSION_CFG_T cfg;
 } AI_SESSION_T;
 
@@ -861,7 +861,12 @@ OPERATE_RET __ai_parse_session_close_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
         }
 
         if (attr.type == AI_ATTR_SESSION_ID) {
-            close->id = attr.value.str;
+            if ((attr.length == 0) || (attr.length > AI_UUID_V4_LEN)) {
+                PR_ERR("close session id length invalid %d", attr.length);
+                return OPRT_INVALID_PARM;
+            }
+            memcpy(close->id, attr.value.str, attr.length);
+            close->id[attr.length] = '\0';
             PR_NOTICE("close session id:%s", close->id);
         } else if (attr.type == AI_ATTR_SESSION_CLOSE_ERR_CODE) {
             close->code = attr.value.u16;
@@ -870,7 +875,7 @@ OPERATE_RET __ai_parse_session_close_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
             PR_ERR("unknow attr type:%d", attr.type);
         }
     }
-    if (NULL == close->id) {
+    if ('\0' == close->id[0]) {
         PR_ERR("close session id was null");
         return OPRT_INVALID_PARM;
     }
@@ -893,7 +898,12 @@ OPERATE_RET __ai_parse_session_state_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
         }
 
         if (attr.type == AI_ATTR_SESSION_ID) {
-            state->id = attr.value.str;
+            if ((attr.length == 0) || (attr.length > AI_UUID_V4_LEN)) {
+                PR_ERR("state session id length invalid %d", attr.length);
+                return OPRT_INVALID_PARM;
+            }
+            memcpy(state->id, attr.value.str, attr.length);
+            state->id[attr.length] = '\0';
             PR_NOTICE("state session id:%s", state->id);
         } else if (attr.type == AI_ATTR_SESSION_STATE_CHANGE_CODE) {
             state->code = attr.value.u16;
@@ -905,7 +915,7 @@ OPERATE_RET __ai_parse_session_state_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
             PR_ERR("unknow attr type:%d", attr.type);
         }
     }
-    if (NULL == state->id) {
+    if ('\0' == state->id[0]) {
         PR_ERR("session state id was null");
         return OPRT_INVALID_PARM;
     }
@@ -1146,7 +1156,7 @@ STATIC OPERATE_RET __ai_biz_session_destory(AI_SESSION_ID id, AI_STATUS_CODE cod
 {
     OPERATE_RET rt  = OPRT_OK;
     UINT_T      idx = 0;
-    if ((id == NULL) || (ai_basic_biz == NULL)) {
+    if ((id == NULL) || (id[0] == '\0') || (ai_basic_biz == NULL)) {
         PR_ERR("del session id or biz is null");
         return OPRT_INVALID_PARM;
     }
@@ -1205,9 +1215,17 @@ OPERATE_RET __ai_biz_recv_handle(CHAR_T *data, UINT_T len, AI_FRAG_FLAG frag)
         attr_info.flag = attr_flag;
         attr_info.type = type;
         if (attr_flag == AI_HAS_ATTR) {
+            if (offset + SIZEOF(attr_len) > len) {
+                PR_ERR("biz pkt too short for attr len, len:%u", len);
+                return OPRT_INVALID_PARM;
+            }
             memcpy(&attr_len, data + offset, SIZEOF(attr_len));
             attr_len = UNI_NTOHL(attr_len);
             offset += SIZEOF(attr_len);
+            if (attr_len > len - offset) {
+                PR_ERR("biz attr len invalid:%u, pkt len:%u", attr_len, len);
+                return OPRT_INVALID_PARM;
+            }
             attr_buf = data + offset;
             rt       = __ai_parse_biz_attr(type, attr_buf, attr_len, &attr_info);
             if (OPRT_OK != rt) {
@@ -1222,7 +1240,8 @@ OPERATE_RET __ai_biz_recv_handle(CHAR_T *data, UINT_T len, AI_FRAG_FLAG frag)
         } else if (type == AI_PT_SESSION_STATE_CHANGE) {
             AI_SESSION_STATE_ATTR_T *state = &attr_info.value.state;
             if (state->code == AI_CODE_AGENT_TOKEN_EXPIRED) {
-                PR_NOTICE("agent token expired");
+                PR_NOTICE("agent token expired, close session:%s", state->id);
+                return __ai_biz_session_destory(state->id, AI_CODE_AGENT_TOKEN_EXPIRED, FALSE);
             }
             return OPRT_OK;
         }
@@ -1467,7 +1486,8 @@ OPERATE_RET tuya_ai_biz_crt_session(UINT_T bizCode, UINT64_T bizTag, AI_SESSION_
     for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
         if (ai_basic_biz->session[idx].id[0] == 0) {
             memcpy(&ai_basic_biz->session[idx].cfg, cfg, SIZEOF(AI_SESSION_CFG_T));
-            memcpy(ai_basic_biz->session[idx].id, id, strlen(id));
+            strncpy(ai_basic_biz->session[idx].id, id, AI_UUID_V4_LEN);
+            ai_basic_biz->session[idx].id[AI_UUID_V4_LEN] = '\0';
             AI_PROTO_D("create session idx:%d", idx);
             break;
         }
@@ -1483,6 +1503,11 @@ OPERATE_RET tuya_ai_biz_crt_session(UINT_T bizCode, UINT64_T bizTag, AI_SESSION_
     }
     AI_PROTO_D("create session success");
     return rt;
+}
+
+OPERATE_RET tuya_ai_biz_del_session(AI_SESSION_ID id, AI_STATUS_CODE code)
+{
+    return __ai_biz_session_destory(id, code, TRUE);
 }
 
 STATIC UINT_T s_ai_resv_send_id[AI_BIZ_MAX_NUM] = {101, 103, 105, 107, 109};

@@ -193,6 +193,14 @@ STATIC OPERATE_RET __ai_conn_close(VOID)
     OPERATE_RET rt = OPRT_OK;
     ty_publish_event(EVENT_AI_CLIENT_CLOSE, NULL);
     tuya_ai_client_stop_ping();
+    if (ai_basic_client) {
+        if (ai_basic_client->tid) {
+            core_sw_timer_stop(ai_basic_client->tid);
+        }
+        if (ai_basic_client->idle_check_timer) {
+            core_sw_timer_stop(ai_basic_client->idle_check_timer);
+        }
+    }
     tuya_ai_basic_conn_close(AI_CODE_CLOSE_BY_CLIENT);
     __ai_client_set_state(AI_STATE_IDLE);
     return rt;
@@ -270,16 +278,32 @@ STATIC VOID __ai_handle_conn_close(CHAR_T *data, UINT_T len)
 {
     PR_NOTICE("recv conn close by server");
     AI_PAYLOAD_HEAD_T *packet = (AI_PAYLOAD_HEAD_T *)data;
-    if (packet->attribute_flag != AI_HAS_ATTR) {
-        PR_ERR("refresh resp packet has no attribute");
-        return;
+    if (packet->attribute_flag == AI_HAS_ATTR) {
+        UINT_T attr_len = 0;
+        UINT_T offset   = SIZEOF(AI_PAYLOAD_HEAD_T) + SIZEOF(attr_len);
+        if (offset <= len) {
+            memcpy(&attr_len, data + SIZEOF(AI_PAYLOAD_HEAD_T), SIZEOF(attr_len));
+            attr_len = UNI_NTOHL(attr_len);
+            if (attr_len <= len - offset) {
+                tuya_ai_parse_conn_close(data + offset, attr_len);
+            } else {
+                PR_ERR("conn close attr len invalid:%u, pkt len:%u", attr_len, len);
+            }
+        } else {
+            PR_ERR("conn close pkt too short:%u", len);
+        }
+    } else {
+        PR_NOTICE("conn close packet has no attribute");
     }
-
-    UINT_T attr_len = 0;
-    memcpy(&attr_len, data + SIZEOF(AI_PAYLOAD_HEAD_T), SIZEOF(attr_len));
-    attr_len      = UNI_NTOHL(attr_len);
-    UINT_T offset = SIZEOF(AI_PAYLOAD_HEAD_T) + SIZEOF(attr_len);
-    tuya_ai_parse_conn_close(data + offset, attr_len);
+    tuya_ai_client_stop_ping();
+    if (ai_basic_client) {
+        if (ai_basic_client->tid) {
+            core_sw_timer_stop(ai_basic_client->tid);
+        }
+        if (ai_basic_client->idle_check_timer) {
+            core_sw_timer_stop(ai_basic_client->idle_check_timer);
+        }
+    }
     ty_publish_event(EVENT_AI_CLIENT_CLOSE, NULL);
     __ai_client_set_state(AI_STATE_IDLE);
     return;

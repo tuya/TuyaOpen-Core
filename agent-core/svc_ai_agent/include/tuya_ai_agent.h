@@ -111,6 +111,15 @@ VOID tuya_ai_agent_deinit(VOID);
 OPERATE_RET tuya_ai_agent_crt_session(CHAR_T *scode, UINT_T bizCode, UINT64_T bizTag, BYTE_T *attr, UINT_T attr_len);
 
 /**
+ * @brief ai agent delete session
+ *
+ * @param[in] scode solution code
+ *
+ * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
+ */
+OPERATE_RET tuya_ai_agent_del_session(CHAR_T *scode);
+
+/**
  * @brief ai agent event
  *
  * @param[in] scode solution code

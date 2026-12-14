@@ -210,6 +210,16 @@ typedef struct {
 OPERATE_RET tuya_ai_biz_crt_session(UINT_T bizCode, UINT64_T bizTag, AI_SESSION_CFG_T *cfg, BYTE_T *attr, UINT_T attr_len, CHAR_T *token, AI_SESSION_ID id);
 
 /**
+ * @brief delete session
+ *
+ * @param[in] id session id
+ * @param[in] code status code
+ *
+ * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
+ */
+OPERATE_RET tuya_ai_biz_del_session(AI_SESSION_ID id, AI_STATUS_CODE code);
+
+/**
  * @brief send ai biz packet
  *
  * @param[in] id channel id

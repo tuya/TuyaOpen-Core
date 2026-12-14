@@ -818,6 +818,10 @@ STATIC VOID __ai_agent_set_sid(AI_AGENT_SESSION_T *session, CHAR_T *scode, AI_SE
 STATIC VOID __ai_agent_del_sid(AI_SESSION_ID id)
 {
     UINT_T idx = 0;
+    if ((id == NULL) || (id[0] == '\0')) {
+        PR_ERR("ai agent del sid is null");
+        return;
+    }
     for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
         if (ai_agent_ctx.session[idx].sid[0] != '\0' &&
             !strcmp(ai_agent_ctx.session[idx].sid, id)) {
@@ -1086,6 +1090,28 @@ OPERATE_RET tuya_ai_agent_crt_session(CHAR_T *scode, UINT_T bizCode, UINT64_T bi
 #endif
     }
     return rt;
+}
+
+OPERATE_RET tuya_ai_agent_del_session(CHAR_T *scode)
+{
+    UINT_T idx = 0;
+    CHAR_T sid[AI_UUID_V4_LEN + 1] = {0};
+
+    for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
+        if (ai_agent_ctx.session[idx].sid[0] != '\0' &&
+            ((!scode && ai_agent_ctx.session[idx].scode[0] == 0) ||
+             (scode && strcmp(ai_agent_ctx.session[idx].scode, scode) == 0))) {
+            PR_DEBUG("del session idx:%d", idx);
+            strncpy(sid, ai_agent_ctx.session[idx].sid, AI_UUID_V4_LEN);
+            memset(&ai_agent_ctx.session[idx], 0, SIZEOF(AI_AGENT_SESSION_T));
+            break;
+        }
+    }
+    if (idx >= AI_SESSION_MAX_NUM) {
+        PR_ERR("session not found, scode:%s", scode ? scode : "null");
+        return OPRT_COM_ERROR;
+    }
+    return tuya_ai_biz_del_session(sid, AI_CODE_OK);
 }
 
 STATIC OPERATE_RET __ai_session_closed_evt(VOID_T *data)
