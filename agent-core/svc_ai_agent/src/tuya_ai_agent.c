@@ -55,6 +55,8 @@
 #include "http_inf.h"
 #include "http_manager.h"
 #include "core_workq_service.h"
+#include "core_sw_timer.h"
+#include "core_time_service.h"
 #include "tuya_ai_mqtt.h"
 #include "core_symmetry.h"
 #include "smart_frame.h"
@@ -62,33 +64,125 @@
 #include "tuya_ai_protocol.h"
 
 #define INTTERUPT_TIME_MAX 16
+#ifndef AI_AGENT_RESP_TIMEOUT_MS
+#define AI_AGENT_RESP_TIMEOUT_MS (15 * 1000)
+#endif
 
 typedef struct {
-    CHAR_T                 scode[AI_SOLUTION_CODE_LEN]; // global scode
-    AI_ATTR_BASE_T         up_attr;
-    AI_ATTR_BASE_T         down_attr;
-    AI_INPUT_SEND_T        biz_get[AI_BIZ_MAX_NUM];
-    AI_AGENT_SESSION_T     session[AI_SESSION_MAX_NUM];
-    CHAR_T                 cfg_eid[AI_UUID_V4_LEN + 1]; // will auto clear after session create
-    CHAR_T                *event_param;                 // will auto clear after event start
-    CHAR_T                *session_param;               // will auto clear after session create
-    AI_AGENT_TTS_CFG_T     tts_cfg;
-    CHAR_T                 last_intr_time[INTTERUPT_TIME_MAX]; // last chat break time
-    BOOL_T                 enable_crt_session_ext;             // enable crt session external
-    BOOL_T                 enable_internal_scode;              // enable internal solution code
-    BOOL_T                 enable_serv_vad;                    // enable server vad
-    BOOL_T                 enable_proc_intr;                   // enable processing interrupt
-    BOOL_T                 enable_mcp;                         // enable mcp tools
-    BOOL_T                 enable_joyinside;                   // enable joyinside cloud
-    TY_AI_MCP_CB           mcp_cb;
-    VOID                  *mcp_user_data;
-    AI_AGENT_RECV_DATA_T  *recv[AI_SESSION_MAX_NUM];
-    AI_VIDEO_STREAM_E      video_stream;
+    TIME_T create_time;
+    TIME_T last_tx_time;
+    TIME_T last_rx_time;
+    UINT_T turn_cnt;
+} AI_AGENT_SESSION_STATS_T;
+
+typedef struct {
+    CHAR_T                   scode[AI_SOLUTION_CODE_LEN]; // global scode
+    AI_ATTR_BASE_T           up_attr;
+    AI_ATTR_BASE_T           down_attr;
+    AI_INPUT_SEND_T          biz_get[AI_BIZ_MAX_NUM];
+    AI_AGENT_SESSION_T       session[AI_SESSION_MAX_NUM];
+    AI_AGENT_SESSION_STATS_T sess_stats[AI_SESSION_MAX_NUM];
+    CHAR_T                   cfg_eid[AI_UUID_V4_LEN + 1]; // will auto clear after session create
+    CHAR_T                  *event_param;                 // will auto clear after event start
+    CHAR_T                  *session_param;               // will auto clear after session create
+    AI_AGENT_TTS_CFG_T       tts_cfg;
+    CHAR_T                   last_intr_time[INTTERUPT_TIME_MAX]; // last chat break time
+    BOOL_T                   enable_crt_session_ext;             // enable crt session external
+    BOOL_T                   enable_internal_scode;              // enable internal solution code
+    BOOL_T                   enable_serv_vad;                    // enable server vad
+    BOOL_T                   enable_proc_intr;                   // enable processing interrupt
+    BOOL_T                   enable_mcp;                         // enable mcp tools
+    BOOL_T                   enable_joyinside;                   // enable joyinside cloud
+    TY_AI_MCP_CB             mcp_cb;
+    VOID                    *mcp_user_data;
+    AI_AGENT_RECV_DATA_T    *recv[AI_SESSION_MAX_NUM];
+    AI_VIDEO_STREAM_E        video_stream;
+    TIMER_ID                 resp_timeout_timer;
+    BOOL_T                   resp_pending;
+    TIME_T                   resp_end_time;
+    TIME_T                   resp_sess_create_time;
+    CHAR_T                   resp_sid[AI_UUID_V4_LEN + 1];
+    CHAR_T                   resp_eid[AI_UUID_V4_LEN + 1];
 } AI_AGENT_CTX_T;
 STATIC AI_AGENT_CTX_T ai_agent_ctx;
 
 STATIC OPERATE_RET __mcp_handle(CHAR_T *sid, CHAR_T *eid, CHAR_T *data);
 STATIC VOID tuya_ai_agent_set_eid(AI_EVENT_ID eid);
+
+STATIC VOID __ai_agent_resp_timeout_cb(TIMER_ID timer_id, VOID_T *data)
+{
+    (VOID)timer_id;
+    (VOID)data;
+    if (!ai_agent_ctx.resp_pending) {
+        return;
+    }
+    ai_agent_ctx.resp_pending = FALSE;
+    TIME_T now                = core_time_get_posix();
+    TIME_T sess_age           = (ai_agent_ctx.resp_sess_create_time > 0 && now >= ai_agent_ctx.resp_sess_create_time)
+                                    ? (now - ai_agent_ctx.resp_sess_create_time)
+                                    : 0;
+    PR_WARN("[ai_sess] NO CLOUD RESPONSE after %us! sid:%s eid:%s sess_age:%lds client_ready:%d",
+            (UINT_T)(AI_AGENT_RESP_TIMEOUT_MS / 1000),
+            ai_agent_ctx.resp_sid,
+            ai_agent_ctx.resp_eid,
+            (long)sess_age,
+            tuya_ai_client_is_ready());
+}
+
+STATIC VOID __ai_agent_resp_watch_stop(CONST CHAR_T *source)
+{
+    if (!ai_agent_ctx.resp_pending) {
+        return;
+    }
+    ai_agent_ctx.resp_pending = FALSE;
+    if (ai_agent_ctx.resp_timeout_timer) {
+        core_sw_timer_stop(ai_agent_ctx.resp_timeout_timer);
+    }
+    if (source) {
+        TIME_T now     = core_time_get_posix();
+        TIME_T latency = (ai_agent_ctx.resp_end_time > 0 && now >= ai_agent_ctx.resp_end_time)
+                             ? (now - ai_agent_ctx.resp_end_time)
+                             : 0;
+        PR_NOTICE("[ai_sess] first cloud rx (%s) after %lds sid:%s eid:%s",
+                  source, (long)latency, ai_agent_ctx.resp_sid, ai_agent_ctx.resp_eid);
+    }
+}
+
+STATIC VOID __ai_agent_resp_watch_start(UINT_T idx, AI_AGENT_SESSION_T *session)
+{
+    if (!session) {
+        return;
+    }
+    ai_agent_ctx.resp_pending          = TRUE;
+    ai_agent_ctx.resp_end_time         = core_time_get_posix();
+    ai_agent_ctx.resp_sess_create_time = (idx < AI_SESSION_MAX_NUM) ? ai_agent_ctx.sess_stats[idx].create_time : 0;
+    strncpy(ai_agent_ctx.resp_sid, session->sid, AI_UUID_V4_LEN);
+    ai_agent_ctx.resp_sid[AI_UUID_V4_LEN] = '\0';
+    strncpy(ai_agent_ctx.resp_eid, session->eid, AI_UUID_V4_LEN);
+    ai_agent_ctx.resp_eid[AI_UUID_V4_LEN] = '\0';
+    if (ai_agent_ctx.resp_timeout_timer) {
+        core_sw_timer_stop(ai_agent_ctx.resp_timeout_timer);
+        core_sw_timer_start(ai_agent_ctx.resp_timeout_timer, AI_AGENT_RESP_TIMEOUT_MS, CORE_TIMER_ONCE);
+    }
+}
+
+STATIC VOID __ai_agent_mark_rx(CONST CHAR_T *source, CONST CHAR_T *sid, CONST CHAR_T *scode)
+{
+    TIME_T now = core_time_get_posix();
+    UINT_T idx = 0;
+    for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
+        if (ai_agent_ctx.session[idx].sid[0] == '\0') {
+            continue;
+        }
+        if ((sid && sid[0] != '\0' && strcmp(ai_agent_ctx.session[idx].sid, sid) == 0) ||
+            (!sid && ((!scode && ai_agent_ctx.session[idx].scode[0] == '\0') ||
+                      (scode && strcmp(ai_agent_ctx.session[idx].scode, scode) == 0)))) {
+            ai_agent_ctx.sess_stats[idx].last_rx_time = now;
+            break;
+        }
+    }
+    __ai_agent_resp_watch_stop(source);
+}
 
 STATIC OPERATE_RET __parse_attr_time(BYTE_T *data, UINT_T len, CHAR_T *time_str)
 {
@@ -153,7 +247,8 @@ CHAR_T *tuya_ai_agent_get_scode(CHAR_T *scode)
 
 STATIC OPERATE_RET __ai_event_cb(AI_EVENT_ATTR_T *event, AI_EVENT_HEAD_T *head, VOID *data)
 {
-    PR_DEBUG("[====ai event cb====] type:%d, sid:%s, eid:%s", head->type, event->session_id, event->event_id);
+    PR_NOTICE("[ai_sess] rx event type:%d sid:%s eid:%s", head->type, event->session_id, event->event_id);
+    __ai_agent_mark_rx("event", event->session_id, NULL);
     if ((head->type == AI_EVENT_CHAT_BREAK) || (head->type == AI_EVENT_SERVER_VAD)) {
         if (head->type == AI_EVENT_CHAT_BREAK && event->user_data && event->user_len > 0) {
             /* filter chat break event */
@@ -180,6 +275,8 @@ STATIC OPERATE_RET __ai_audio_recv_cb(AI_BIZ_ATTR_INFO_T *attr, AI_BIZ_HEAD_INFO
 
     switch (head->stream_flag) {
     case AI_STREAM_START:
+        PR_NOTICE("[ai_sess] rx audio START len:%u", head->len);
+        __ai_agent_mark_rx("audio", NULL, (CHAR_T *)usr_data);
         if (attr && attr->flag == AI_HAS_ATTR) {
             tuya_ai_output_attr(attr);
         }
@@ -190,6 +287,7 @@ STATIC OPERATE_RET __ai_audio_recv_cb(AI_BIZ_ATTR_INFO_T *attr, AI_BIZ_HEAD_INFO
         rt = tuya_ai_output_write(AI_PT_AUDIO, (UINT8_T *)data, head->len);
         break;
     case AI_STREAM_END:
+        PR_NOTICE("[ai_sess] rx audio END len:%u", head->len);
         if (head->len > 0) {
             rt = tuya_ai_output_write(AI_PT_AUDIO, (UINT8_T *)data, head->len);
         }
@@ -740,6 +838,10 @@ STATIC OPERATE_RET __ai_text_recv_cb(AI_BIZ_ATTR_INFO_T *attr, AI_BIZ_HEAD_INFO_
         eof = ty_cJSON_GetNumberValue(json_eof);
     }
     ty_cJSON *json_data = ty_cJSON_GetObjectItem(root, "data");
+    __ai_agent_mark_rx("text", NULL, (CHAR_T *)usr_data);
+    if (eof || !bizType || strcmp(bizType, "NLG") != 0) {
+        PR_NOTICE("[ai_sess] rx text bizType:%s eof:%d len:%u", bizType ? bizType : "null", eof, head->len);
+    }
 
     if (eof && bizType && strcmp(bizType, "ASR") == 0) {
         __ai_parse_asr(json_data, eof);
@@ -776,7 +878,21 @@ STATIC BOOL_T __ai_agent_is_session_crt(CHAR_T *scode)
         if (ai_agent_ctx.session[idx].sid[0] != '\0' &&
             ((!scode && ai_agent_ctx.session[idx].scode[0] == 0) ||
              (scode && strcmp(ai_agent_ctx.session[idx].scode, scode) == 0))) {
-            PR_DEBUG("use session %s", ai_agent_ctx.session[idx].sid);
+            TIME_T now     = core_time_get_posix();
+            TIME_T age     = (ai_agent_ctx.sess_stats[idx].create_time > 0 && now >= ai_agent_ctx.sess_stats[idx].create_time)
+                                 ? (now - ai_agent_ctx.sess_stats[idx].create_time)
+                                 : 0;
+            TIME_T idle_tx = (ai_agent_ctx.sess_stats[idx].last_tx_time > 0 && now >= ai_agent_ctx.sess_stats[idx].last_tx_time)
+                                 ? (now - ai_agent_ctx.sess_stats[idx].last_tx_time)
+                                 : 0;
+            TIME_T idle_rx = (ai_agent_ctx.sess_stats[idx].last_rx_time > 0 && now >= ai_agent_ctx.sess_stats[idx].last_rx_time)
+                                 ? (now - ai_agent_ctx.sess_stats[idx].last_rx_time)
+                                 : 0;
+            PR_NOTICE("[ai_sess] reuse sid:%s scode:%s age:%lds idle_tx:%lds idle_rx:%lds turns:%u",
+                      ai_agent_ctx.session[idx].sid,
+                      ai_agent_ctx.session[idx].scode,
+                      (long)age, (long)idle_tx, (long)idle_rx,
+                      ai_agent_ctx.sess_stats[idx].turn_cnt);
             return TRUE;
         }
     }
@@ -825,13 +941,22 @@ STATIC VOID __ai_agent_del_sid(AI_SESSION_ID id)
     for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
         if (ai_agent_ctx.session[idx].sid[0] != '\0' &&
             !strcmp(ai_agent_ctx.session[idx].sid, id)) {
+            TIME_T now = core_time_get_posix();
+            TIME_T age = (ai_agent_ctx.sess_stats[idx].create_time > 0 && now >= ai_agent_ctx.sess_stats[idx].create_time)
+                             ? (now - ai_agent_ctx.sess_stats[idx].create_time)
+                             : 0;
+            PR_NOTICE("[ai_sess] closed sid:%s idx:%u age:%lds turns:%u",
+                      id, idx, (long)age, ai_agent_ctx.sess_stats[idx].turn_cnt);
             memset(&ai_agent_ctx.session[idx], 0, SIZEOF(AI_AGENT_SESSION_T));
-            PR_DEBUG("del session idx:%d", idx);
+            memset(&ai_agent_ctx.sess_stats[idx], 0, SIZEOF(AI_AGENT_SESSION_STATS_T));
+            if (ai_agent_ctx.resp_pending && strcmp(ai_agent_ctx.resp_sid, id) == 0) {
+                __ai_agent_resp_watch_stop(NULL);
+            }
             break;
         }
     }
     if (idx >= AI_SESSION_MAX_NUM) {
-        PR_ERR("ai agent session not found");
+        PR_ERR("ai agent session not found, sid:%s", id);
         return;
     }
     return;
@@ -919,14 +1044,17 @@ OPERATE_RET tuya_ai_agent_crt_session(CHAR_T *scode, UINT_T bizCode, UINT64_T bi
     }
     PR_DEBUG("ai session new");
 
-    idx = __ai_agent_find_free_sid();
-    if (idx >= AI_SESSION_MAX_NUM) {
-        PR_ERR("ai agent session full %d, %d", idx, AI_SESSION_MAX_NUM);
+    UINT_T slot_idx = __ai_agent_find_free_sid();
+    if (slot_idx >= AI_SESSION_MAX_NUM) {
+        PR_ERR("ai agent session full %d, %d", slot_idx, AI_SESSION_MAX_NUM);
         return OPRT_COM_ERROR;
     }
-    AI_AGENT_SESSION_T *session = &ai_agent_ctx.session[idx];
+    AI_AGENT_SESSION_T *session = &ai_agent_ctx.session[slot_idx];
     memset(session, 0, SIZEOF(AI_AGENT_SESSION_T));
-    strncpy(session->scode, scode, SIZEOF(session->scode) - 1);
+    memset(&ai_agent_ctx.sess_stats[slot_idx], 0, SIZEOF(AI_AGENT_SESSION_STATS_T));
+    if (scode) {
+        strncpy(session->scode, scode, SIZEOF(session->scode) - 1);
+    }
 
     AI_SESSION_CFG_T session_cfg = {0};
     memset(&session_cfg, 0, SIZEOF(AI_SESSION_CFG_T));
@@ -1076,11 +1204,12 @@ OPERATE_RET tuya_ai_agent_crt_session(CHAR_T *scode, UINT_T bizCode, UINT64_T bi
     CHAR_T sid[AI_UUID_V4_LEN + 1] = {0};
     rt                             = tuya_ai_biz_crt_session(bizCode, bizTag, &session_cfg, out, out_len, token, sid);
     if (rt != OPRT_OK) {
-        PR_ERR("create session failed");
+        PR_ERR("[ai_sess] create session failed, scode:%s rt:%d", scode ? scode : "", rt);
         tuya_ai_output_alert(AT_NETWORK_FAIL);
     } else {
-        PR_DEBUG("create session:%s success, scode:%s", sid, scode);
-        __ai_agent_set_sid(session, scode, sid, &session_cfg, agent.token);
+        PR_NOTICE("[ai_sess] created sid:%s scode:%s bizCode:%u idx:%u", sid, scode ? scode : "", bizCode, slot_idx);
+        __ai_agent_set_sid(session, scode ? scode : "", sid, &session_cfg, agent.token);
+        ai_agent_ctx.sess_stats[slot_idx].create_time = core_time_get_posix();
     }
     if (attr == NULL) {
 #if defined(AI_VERSION) && (0x01 == AI_VERSION)
@@ -1101,9 +1230,14 @@ OPERATE_RET tuya_ai_agent_del_session(CHAR_T *scode)
         if (ai_agent_ctx.session[idx].sid[0] != '\0' &&
             ((!scode && ai_agent_ctx.session[idx].scode[0] == 0) ||
              (scode && strcmp(ai_agent_ctx.session[idx].scode, scode) == 0))) {
-            PR_DEBUG("del session idx:%d", idx);
+            PR_NOTICE("[ai_sess] del active sid:%s scode:%s idx:%u",
+                      ai_agent_ctx.session[idx].sid, scode ? scode : "", idx);
             strncpy(sid, ai_agent_ctx.session[idx].sid, AI_UUID_V4_LEN);
             memset(&ai_agent_ctx.session[idx], 0, SIZEOF(AI_AGENT_SESSION_T));
+            memset(&ai_agent_ctx.sess_stats[idx], 0, SIZEOF(AI_AGENT_SESSION_STATS_T));
+            if (ai_agent_ctx.resp_pending && strcmp(ai_agent_ctx.resp_sid, sid) == 0) {
+                __ai_agent_resp_watch_stop(NULL);
+            }
             break;
         }
     }
@@ -1169,6 +1303,7 @@ OPERATE_RET tuya_ai_agent_init(AI_AGENT_CFG_T *cfg)
         cfg->security_cfg.image_er = AI_IMAGE_ENCRYPT_ALL;
 #endif
         TUYA_CALL_ERR_GOTO(tuya_ai_client_init(__ai_agent_mq_handle, &cfg->security_cfg), EXIT);
+        TUYA_CALL_ERR_GOTO(core_sw_timer_create(__ai_agent_resp_timeout_cb, NULL, &ai_agent_ctx.resp_timeout_timer), EXIT);
         ty_subscribe_event(EVENT_AI_SESSION_CLOSE, "ai.agent", __ai_session_closed_evt, SUBSCRIBE_TYPE_NORMAL);
 #if defined(ENABLE_JOYINSIDE) && (ENABLE_JOYINSIDE == 1)
     }
@@ -1200,6 +1335,10 @@ VOID tuya_ai_agent_deinit(VOID)
     ty_unsubscribe_event(EVENT_AI_CLIENT_RUN, "ai.agent", __ai_client_run_evt);
     ty_unsubscribe_event(EVENT_DEVOS_STATE_CHANGE, "ai.agent", __ai_devos_state_evt);
     __ai_agent_free_recv_cb();
+    if (ai_agent_ctx.resp_timeout_timer) {
+        core_sw_timer_delete(ai_agent_ctx.resp_timeout_timer);
+        ai_agent_ctx.resp_timeout_timer = NULL;
+    }
     if (ai_agent_ctx.event_param) {
         Free(ai_agent_ctx.event_param);
     }
@@ -1361,10 +1500,21 @@ STATIC OPERATE_RET __ai_upload_stream(CHAR_T *scode, AI_PACKET_PT ptype, AI_BIZ_
         }
 
         USHORT_T id = __ai_agent_get_send_id(ptype, session);
+        OPERATE_RET send_rt = tuya_ai_send_biz_pkt(id, &attr, ptype, &head, data);
+        if (AI_STREAM_START == stype) {
+            PR_NOTICE("[ai_sess] tx stream START ptype:%d id:%u len:%u sid:%s eid:%s rt:%d",
+                      ptype, id, len, session->sid, session->eid, send_rt);
+        } else if (AI_STREAM_END == stype) {
+            PR_NOTICE("[ai_sess] tx stream END ptype:%d id:%u sid:%s eid:%s rt:%d",
+                      ptype, id, session->sid, session->eid, send_rt);
+        } else if (send_rt != OPRT_OK) {
+            PR_ERR("[ai_sess] tx stream FAIL ptype:%d flag:%d id:%u len:%u sid:%s eid:%s rt:%d",
+                   ptype, stype, id, len, session->sid, session->eid, send_rt);
+        } else {
+            PR_DEBUG("[ptype %d upload stream] len:%d flag %d, total_len:%d, id:%d", ptype, len, stype, total_len, id);
+        }
 
-        PR_DEBUG("[ptype %d upload stream] len:%d flag %d, total_len:%d, id:%d", ptype, len, stype, total_len, id);
-
-        return tuya_ai_send_biz_pkt(id, &attr, ptype, &head, data);
+        return send_rt;
     }
     return OPRT_OK;
 }
@@ -1475,19 +1625,37 @@ OPERATE_RET tuya_ai_agent_event_s(CHAR_T *scode, AI_EVENT_TYPE etype, AI_PACKET_
     } else {
         AI_AGENT_SESSION_T *session = tuya_ai_agent_get_session(scode);
         if ((session == NULL) || (session->sid[0] == 0)) {
+            PR_WARN("[ai_sess] tx event type:%d dropped: no active session (scode:%s)", etype, scode ? scode : "");
             return OPRT_COM_ERROR;
         }
+        UINT_T sess_idx = (UINT_T)(session - ai_agent_ctx.session);
         if (AI_EVENT_START == etype) {
+            __ai_agent_resp_watch_stop(NULL);
             rt = __ai_event_start(session->sid, session->eid);
+            if (sess_idx < AI_SESSION_MAX_NUM) {
+                ai_agent_ctx.sess_stats[sess_idx].last_tx_time = core_time_get_posix();
+                ai_agent_ctx.sess_stats[sess_idx].turn_cnt++;
+            }
+            PR_NOTICE("[ai_sess] tx event START sid:%s eid:%s rt:%d", session->sid, session->eid, rt);
         } else if (AI_EVENT_PAYLOADS_END == etype) {
             USHORT_T send_id = __ai_agent_get_send_id(ptype, session);
             rt               = __ai_event_payloads_end(session->sid, session->eid, send_id);
         } else if (AI_EVENT_END == etype) {
             rt = tuya_ai_event_end(session->sid, session->eid, NULL, 0);
+            if (sess_idx < AI_SESSION_MAX_NUM) {
+                ai_agent_ctx.sess_stats[sess_idx].last_tx_time = core_time_get_posix();
+            }
+            PR_NOTICE("[ai_sess] tx event END sid:%s eid:%s rt:%d", session->sid, session->eid, rt);
+            if (rt == OPRT_OK) {
+                __ai_agent_resp_watch_start(sess_idx, session);
+            }
         } else if (AI_EVENT_ONE_SHOT == etype) {
             rt = tuya_ai_event_one_shot(session->sid, session->eid, NULL, 0);
+            PR_NOTICE("[ai_sess] tx event ONE_SHOT sid:%s eid:%s rt:%d", session->sid, session->eid, rt);
         } else if (AI_EVENT_CHAT_BREAK == etype) {
+            __ai_agent_resp_watch_stop(NULL);
             rt = tuya_ai_event_chat_break(session->sid, session->eid, NULL, 0);
+            PR_NOTICE("[ai_sess] tx event CHAT_BREAK sid:%s eid:%s rt:%d", session->sid, session->eid, rt);
         }
     }
 

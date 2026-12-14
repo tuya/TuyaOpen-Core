@@ -177,6 +177,8 @@ STATIC OPERATE_RET __ai_auth_resp(VOID)
     ai_basic_client->recv_biz_pkt = FALSE;
     ai_basic_client->idle_check_enable = FALSE;
     core_sw_timer_start(ai_basic_client->idle_check_timer, AI_IDLE_CHECK_TIME, CORE_TIMER_ONCE);
+    PR_NOTICE("[ai_clt] auth ok, start_time:%ld heartbeat:%us",
+              (long)ai_basic_client->start_time, ai_basic_client->heartbeat_interval);
     __ai_client_set_state(AI_STATE_RUNNING);
     ty_publish_event(EVENT_AI_CLIENT_RUN, NULL);
     return rt;
@@ -184,13 +186,39 @@ STATIC OPERATE_RET __ai_auth_resp(VOID)
 
 STATIC VOID __ai_conn_refresh(TIMER_ID timerID, PVOID_T pTimerArg)
 {
-    tuya_ai_basic_refresh_req();
+    (VOID)timerID;
+    (VOID)pTimerArg;
+    TIME_T uptime = 0;
+    if (ai_basic_client && ai_basic_client->start_time > 0) {
+        TIME_T now = core_time_get_posix();
+        if (now >= ai_basic_client->start_time) {
+            uptime = now - ai_basic_client->start_time;
+        }
+    }
+    OPERATE_RET rt = tuya_ai_basic_refresh_req();
+    if (OPRT_OK != rt) {
+        PR_ERR("[ai_clt] send conn refresh req failed, uptime:%lds rt:%d", (long)uptime, rt);
+    } else {
+        PR_NOTICE("[ai_clt] send conn refresh req ok, uptime:%lds", (long)uptime);
+    }
     return;
 }
 
 STATIC OPERATE_RET __ai_conn_close(VOID)
 {
-    OPERATE_RET rt = OPRT_OK;
+    OPERATE_RET rt     = OPRT_OK;
+    TIME_T      uptime = 0;
+    if (ai_basic_client && ai_basic_client->start_time > 0) {
+        TIME_T now = core_time_get_posix();
+        if (now >= ai_basic_client->start_time) {
+            uptime = now - ai_basic_client->start_time;
+        }
+    }
+    PR_NOTICE("[ai_clt] client closing conn, state:%d uptime:%lds recv_biz:%d idle_chk:%d",
+              ai_basic_client ? (INT_T)ai_basic_client->state : -1,
+              (long)uptime,
+              ai_basic_client ? ai_basic_client->recv_biz_pkt : 0,
+              ai_basic_client ? ai_basic_client->idle_check_enable : 0);
     ty_publish_event(EVENT_AI_CLIENT_CLOSE, NULL);
     tuya_ai_client_stop_ping();
     if (ai_basic_client) {
@@ -276,8 +304,16 @@ STATIC VOID __ai_handle_refresh_resp(CHAR_T *data, UINT_T len)
 
 STATIC VOID __ai_handle_conn_close(CHAR_T *data, UINT_T len)
 {
-    PR_NOTICE("recv conn close by server");
     AI_PAYLOAD_HEAD_T *packet = (AI_PAYLOAD_HEAD_T *)data;
+    TIME_T             uptime = 0;
+    if (ai_basic_client && ai_basic_client->start_time > 0) {
+        TIME_T now = core_time_get_posix();
+        if (now >= ai_basic_client->start_time) {
+            uptime = now - ai_basic_client->start_time;
+        }
+    }
+    PR_NOTICE("[ai_clt] recv conn close by server, uptime:%lds attr_flag:%d len:%u",
+              (long)uptime, packet->attribute_flag, len);
     if (packet->attribute_flag == AI_HAS_ATTR) {
         UINT_T attr_len = 0;
         UINT_T offset   = SIZEOF(AI_PAYLOAD_HEAD_T) + SIZEOF(attr_len);
@@ -342,6 +378,8 @@ STATIC VOID __ai_idle_check(TIMER_ID timer_id, VOID_T *data)
     PR_NOTICE("ai client start time %d, now %d", ai_basic_client->start_time, now_time);
     if (ai_basic_client->idle_check_enable) {
         if (!ai_basic_client->recv_biz_pkt) {
+            PR_NOTICE("[ai_clt] idle check timeout without biz pkt, closing conn (uptime:%lds)",
+                      (long)(now_time - ai_basic_client->start_time));
             __ai_conn_close();
             return;
         } else {
@@ -351,7 +389,9 @@ STATIC VOID __ai_idle_check(TIMER_ID timer_id, VOID_T *data)
         UINT_T random_value = uni_random_range(6);
         UINT_T continue_run_time = (12 + random_value) * 60 * 60;
         if ((now_time - ai_basic_client->start_time) > continue_run_time) {
-            PR_NOTICE("ai continue run large than %d hours, start idle check", continue_run_time);
+            PR_NOTICE("[ai_clt] uptime %lds > %uh (%us), enable idle check",
+                      (long)(now_time - ai_basic_client->start_time),
+                      continue_run_time / 3600, continue_run_time);
             ai_basic_client->idle_check_enable = TRUE;
             ai_basic_client->recv_biz_pkt = FALSE;
         }

@@ -1146,7 +1146,8 @@ STATIC OPERATE_RET __ai_biz_recv_event(AI_EVENT_ATTR_T *event, AI_EVENT_HEAD_T *
     core_mutex_unlock(ai_basic_biz->mutex);
 
     if (idx == AI_SESSION_MAX_NUM) {
-        PR_ERR("session not found");
+        PR_WARN("[ai_biz] rx event session not found, sid:%s eid:%s type:%d",
+                event->session_id, event->event_id, head->type);
         return OPRT_COM_ERROR;
     }
     return rt;
@@ -1173,7 +1174,7 @@ STATIC OPERATE_RET __ai_biz_session_destory(AI_SESSION_ID id, AI_STATUS_CODE cod
     }
     core_mutex_unlock(ai_basic_biz->mutex);
     if (idx == AI_SESSION_MAX_NUM) {
-        PR_ERR("session not found");
+        PR_WARN("[ai_biz] del session not found, sid:%s", id);
         return OPRT_COM_ERROR;
     }
 
@@ -1236,9 +1237,13 @@ OPERATE_RET __ai_biz_recv_handle(CHAR_T *data, UINT_T len, AI_FRAG_FLAG frag)
 
         if (type == AI_PT_SESSION_CLOSE) {
             AI_SESSION_CLOSE_ATTR_T *close = &attr_info.value.close;
+            PR_NOTICE("[ai_biz] recv SESSION_CLOSE sid:%s code:%u attr_flag:%d",
+                      close->id, close->code, attr_flag);
             return __ai_biz_session_destory(close->id, close->code, FALSE);
         } else if (type == AI_PT_SESSION_STATE_CHANGE) {
             AI_SESSION_STATE_ATTR_T *state = &attr_info.value.state;
+            PR_NOTICE("[ai_biz] recv SESSION_STATE_CHANGE sid:%s code:%u attr_flag:%d",
+                      state->id, state->code, attr_flag);
             if (state->code == AI_CODE_AGENT_TOKEN_EXPIRED) {
                 PR_NOTICE("agent token expired, close session:%s", state->id);
                 return __ai_biz_session_destory(state->id, AI_CODE_AGENT_TOKEN_EXPIRED, FALSE);
@@ -1317,7 +1322,7 @@ OPERATE_RET __ai_biz_recv_handle(CHAR_T *data, UINT_T len, AI_FRAG_FLAG frag)
             ai_basic_biz->cb = cb;
         }
         if (idx == AI_SESSION_MAX_NUM) {
-            PR_ERR("session not found");
+            PR_WARN("[ai_biz] rx media session not found, type:%d recv_id:%u", type, recv_id);
             return OPRT_COM_ERROR;
         }
     } else {
@@ -1347,16 +1352,18 @@ STATIC OPERATE_RET __ai_clt_close_evt(VOID *data)
         PR_ERR("ai biz is null");
         return OPRT_OK;
     }
+    UINT_T cleared = 0;
     core_mutex_lock(ai_basic_biz->mutex);
     for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
         if (ai_basic_biz->session[idx].id[0] != 0) {
-            PR_NOTICE("close session id:%s", ai_basic_biz->session[idx].id);
+            PR_NOTICE("[ai_biz] close session on client close, idx:%u sid:%s", idx, ai_basic_biz->session[idx].id);
             ty_publish_event(EVENT_AI_SESSION_CLOSE, ai_basic_biz->session[idx].id);
             memset(&ai_basic_biz->session[idx], 0, SIZEOF(AI_SESSION_T));
+            cleared++;
         }
     }
     core_mutex_unlock(ai_basic_biz->mutex);
-    PR_NOTICE("close all session success");
+    PR_NOTICE("[ai_biz] close all session success, cleared:%u", cleared);
     return OPRT_OK;
 }
 
@@ -1501,7 +1508,7 @@ OPERATE_RET tuya_ai_biz_crt_session(UINT_T bizCode, UINT64_T bizTag, AI_SESSION_
         PR_ERR("session num is full");
         return rt;
     }
-    AI_PROTO_D("create session success");
+    PR_NOTICE("[ai_biz] crt session idx:%u sid:%s bizCode:%u", idx, id, bizCode);
     return rt;
 }
 
