@@ -108,6 +108,19 @@ int tuya_endpoint_update(void);
 int tuya_endpoint_update_auto_region(void);
 
 /**
+ * @brief Resolves an auto-region endpoint into a caller-owned structure.
+ *
+ * Unlike tuya_endpoint_update_auto_region(), this function does not touch the
+ * global endpoint singleton and is safe to call concurrently from background
+ * binding threads. The caller owns endpoint->cert and must release it with
+ * core_free() when no longer needed.
+ *
+ * @param[in,out] endpoint Caller-owned endpoint structure to populate.
+ * @return OPRT_OK on success, or a negative error code on failure.
+ */
+int tuya_endpoint_auto_region_get(tuya_endpoint_t *endpoint);
+
+/**
  * @brief Retrieves the Tuya endpoint.
  *
  * This function returns a pointer to the Tuya endpoint structure.

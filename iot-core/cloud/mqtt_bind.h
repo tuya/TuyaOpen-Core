@@ -35,6 +35,11 @@ extern "C" {
  */
 int mqtt_bind_token_get(tuya_iot_config_t *config);
 
+/**
+ * @brief Stops any running MQTT bind session and waits for its worker thread to exit.
+ */
+void mqtt_bind_stop(void);
+
 #ifdef __cplusplus
 }
 #endif

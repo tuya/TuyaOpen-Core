@@ -239,6 +239,17 @@ int tuya_mqtt_start(tuya_mqtt_context_t *context);
 int tuya_mqtt_stop(tuya_mqtt_context_t *context);
 
 /**
+ * @brief Non-blocking signal to abort any in-progress reconnect backoff wait.
+ *
+ * Safe to call from an event callback or teardown path without taking locks
+ * or performing network I/O. The owner thread still performs tuya_mqtt_stop()
+ * and tuya_mqtt_destory().
+ *
+ * @param context Pointer to the MQTT context.
+ */
+void tuya_mqtt_abort_wait(tuya_mqtt_context_t *context);
+
+/**
  * @brief Executes the MQTT event loop for the Tuya MQTT service.
  *
  * This function is responsible for processing incoming MQTT messages and

@@ -28,6 +28,18 @@ menu "Configure Tuya IoT Service"
                 persist them into KV, and execute the DP action when a timer fires.
                 Disable it to trim the code size if the device does not need cloud timers.
 
+    config ENABLE_AUTO_ACTIVE
+        bool "ENABLE_AUTO_ACTIVE: Enable Tuya cloud direct auto-activation"
+        default n
+
+        help
+                Automatically register the direct MQTT binding channel during
+                tuya_iot_init() so an unactivated device can obtain an activation
+                token from the Tuya cloud once network_check() reports online,
+                without phone app pairing. Network setup is owned by the
+                application, and the product/license must have "Device Direct
+                Cloud" and "Device Auto-Activation" enabled on the Tuya platform.
+
     menuconfig ENABLE_BT_SERVICE
         bool "ENABLE_BT_SERVICE: Enable Tuya BT IoT function"
         default n

@@ -4,6 +4,7 @@
 option(CONFIG_ENABLE_BLUETOOTH "Build core_bluetooth and BLE cloud sources" OFF)
 option(CONFIG_ENABLE_PLATFORM_MBEDTLS "Use platform mbedTLS instead of the bundled copy" OFF)
 option(CONFIG_ENABLE_DEVICE_TIMER "Include tuya_device_timer.c in tuya_cloud_service" OFF)
+option(CONFIG_ENABLE_AUTO_ACTIVE "Automatically register direct MQTT auto-activation in tuya_iot_init" OFF)
 option(CONFIG_ENABLE_TUYA_P2P "Build tuya_p2p subtree" OFF)
 # The P2P ICE/STUN/TURN stack is the vendored libre (baresip/re) subset; there
 # is no backend selection: enabling CONFIG_ENABLE_TUYA_P2P is enough.
@@ -41,6 +42,7 @@ foreach(_tuyaopen_opt
     CONFIG_ENABLE_BLUETOOTH
     CONFIG_ENABLE_PLATFORM_MBEDTLS
     CONFIG_ENABLE_DEVICE_TIMER
+    CONFIG_ENABLE_AUTO_ACTIVE
     CONFIG_ENABLE_TUYA_P2P
     CONFIG_ENABLE_LOCAL_STORE
     CONFIG_ENABLE_IPC_RING_BUFFER

@@ -142,6 +142,8 @@ static int activate_json_string_parse(const char *str, tuya_activated_data_t *ou
     if (cJSON_IsString(stdTimeZone)) {
         strncpy(out->timezone, stdTimeZone->valuestring, sizeof(out->timezone) - 1);
         out->timezone[sizeof(out->timezone) - 1] = '\0';
+    } else {
+        out->timezone[0] = '\0';
     }
 
     cJSON *product_key = cJSON_GetObjectItem(root, "productKey");
@@ -202,14 +204,15 @@ static int activated_data_read(const char *storage_key, tuya_activated_data_t *o
         return rt;
     }
 
-    // Set time zone
-    rt = core_time_set_time_zone(out->timezone);
-    if (OPRT_OK != rt) {
-        PR_ERR("core_time_set_time_zone fail:%d", rt);
+    // Set time zone if present (optional in auto-active responses)
+    if (out->timezone[0] != '\0') {
+        int tz_rt = core_time_set_time_zone(out->timezone);
+        if (OPRT_OK != tz_rt) {
+            PR_WARN("core_time_set_time_zone fail:%d, timezone:%s", tz_rt, out->timezone);
+        }
     }
 
-
-    return rt;
+    return OPRT_OK;
 }
 
 static inline bool is_pid_changed(const tuya_iot_client_t *client)
@@ -830,6 +833,13 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
         return ret;
     }
 #endif /* ENABLE_DEVICE_TIMER */
+
+#if defined(ENABLE_AUTO_ACTIVE) && (ENABLE_AUTO_ACTIVE == 1)
+    ret = tuya_iot_token_get_port_register(client, mqtt_bind_token_get);
+    if (OPRT_OK != ret) {
+        return ret;
+    }
+#endif /* ENABLE_AUTO_ACTIVE */
     s_iot_client_solo = client;
 
     client->state = STATE_IDLE;
@@ -951,6 +961,10 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
     if (client == NULL) {
         return OPRT_INVALID_PARM;
     }
+
+    /* Stop any running direct-MQTT bind worker before tearing down client
+     * resources (config, binding, token semaphore). */
+    mqtt_bind_stop();
 
     tuya_lan_disable();
 
@@ -1589,17 +1603,19 @@ int tuya_iot_version_update_sync(tuya_iot_client_t *client)
     size_t readlen = 0;
     char *readbuf = NULL;
 
-    /* Try read activate config data */
+    /* Try read cached version info */
     char version_key[32];
     snprintf(version_key, sizeof version_key, "%s.ver", client->config.storage_namespace);
     rt = core_kv_get((const char *)version_key, (uint8_t **)&readbuf, &readlen);
-    if (OPRT_OK != rt) {
-        PR_WARN("version save info not found:%d", rt);
+    if (OPRT_NOT_FOUND == rt) {
+        PR_DEBUG("No cached version info, syncing version to cloud.");
+    } else if (OPRT_OK != rt) {
+        PR_WARN("Read cached version info failed:%d, syncing version to cloud.", rt);
     }
 
     /* Compare the version info changed? */
     if (readbuf && readlen == version_len && memcmp(version_buffer, readbuf, version_len) == 0) {
-        PR_DEBUG("The verison unchanged, dont need sync.");
+        PR_DEBUG("The version unchanged, don't need sync.");
         core_free((uint8_t *)readbuf);
         core_free(version_buffer);
         return OPRT_OK;

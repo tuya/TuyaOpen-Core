@@ -635,6 +635,16 @@ int tuya_mqtt_stop(tuya_mqtt_context_t *context)
     return OPRT_OK;
 }
 
+void tuya_mqtt_abort_wait(tuya_mqtt_context_t *context)
+{
+    if (context == NULL) {
+        return;
+    }
+    if (MQTT_IS_INITED(context)) {
+        MQTT_SET_MANUAL_DISC(context, true);
+    }
+}
+
 /**
  * @brief Registers a MQTT protocol with the given context.
  *

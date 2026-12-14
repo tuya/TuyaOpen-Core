@@ -81,7 +81,11 @@ static int tuya_region_regist_key_read(char *region, char *regist_key)
     uint8_t *value = NULL;
     ret = core_kv_get("region", &value, &len);
     if (ret != OPRT_OK) {
-        PR_ERR("core_kv_get region fail:0x%02x", ret);
+        if (OPRT_NOT_FOUND == ret) {
+            PR_DEBUG("region not found in kv");
+        } else {
+            PR_ERR("core_kv_get region fail:%d", ret);
+        }
         return OPRT_KVS_RD_FAIL;
     }
     size_t copy = (len < MAX_LENGTH_REGION) ? len : MAX_LENGTH_REGION;
@@ -91,7 +95,11 @@ static int tuya_region_regist_key_read(char *region, char *regist_key)
 
     ret = core_kv_get("regist_key", &value, &len);
     if (ret != OPRT_OK) {
-        PR_ERR("core_kv_get regist_key fail:0x%02x", ret);
+        if (OPRT_NOT_FOUND == ret) {
+            PR_DEBUG("regist_key not found in kv");
+        } else {
+            PR_ERR("core_kv_get regist_key fail:%d", ret);
+        }
         return OPRT_KVS_RD_FAIL;
     }
     /* regist_key comes from the cloud env field, its length is not locally
@@ -433,6 +441,28 @@ int tuya_endpoint_update_auto_region(void)
     /* Try to get the iot-dns domain data */
     ret = iotdns_cloud_endpoint_get(NULL, endpoint_mgr.regist_key, &endpoint_mgr.endpoint);
     return ret;
+}
+
+int tuya_endpoint_auto_region_get(tuya_endpoint_t *endpoint)
+{
+    if (NULL == endpoint) {
+        return OPRT_INVALID_PARM;
+    }
+
+    if (endpoint->cert != NULL) {
+        core_free(endpoint->cert);
+        endpoint->cert = NULL;
+        endpoint->cert_len = 0;
+    }
+
+    char regist_key[MAX_LENGTH_REGIST + 1] = {0};
+    if (endpoint_mgr.regist_key[0] != '\0') {
+        strncpy(regist_key, endpoint_mgr.regist_key, sizeof(regist_key) - 1);
+    } else {
+        strncpy(regist_key, "pro", sizeof(regist_key) - 1);
+    }
+
+    return iotdns_cloud_endpoint_get(NULL, regist_key, endpoint);
 }
 
 /**
