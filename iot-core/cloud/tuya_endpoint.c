@@ -81,7 +81,11 @@ static int tuya_region_regist_key_read(char *region, char *regist_key)
     uint8_t *value = NULL;
     ret = core_kv_get("region", &value, &len);
     if (ret != OPRT_OK) {
-        PR_ERR("core_kv_get region fail:0x%02x", ret);
+        if (OPRT_NOT_FOUND == ret) {
+            PR_DEBUG("region not found in kv");
+        } else {
+            PR_ERR("core_kv_get region fail:%d", ret);
+        }
         return OPRT_KVS_RD_FAIL;
     }
     size_t copy = (len < MAX_LENGTH_REGION) ? len : MAX_LENGTH_REGION;
@@ -91,7 +95,11 @@ static int tuya_region_regist_key_read(char *region, char *regist_key)
 
     ret = core_kv_get("regist_key", &value, &len);
     if (ret != OPRT_OK) {
-        PR_ERR("core_kv_get regist_key fail:0x%02x", ret);
+        if (OPRT_NOT_FOUND == ret) {
+            PR_DEBUG("regist_key not found in kv");
+        } else {
+            PR_ERR("core_kv_get regist_key fail:%d", ret);
+        }
         return OPRT_KVS_RD_FAIL;
     }
     /* regist_key comes from the cloud env field, its length is not locally

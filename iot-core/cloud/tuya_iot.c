@@ -1603,17 +1603,19 @@ int tuya_iot_version_update_sync(tuya_iot_client_t *client)
     size_t readlen = 0;
     char *readbuf = NULL;
 
-    /* Try read activate config data */
+    /* Try read cached version info */
     char version_key[32];
     snprintf(version_key, sizeof version_key, "%s.ver", client->config.storage_namespace);
     rt = core_kv_get((const char *)version_key, (uint8_t **)&readbuf, &readlen);
-    if (OPRT_OK != rt) {
-        PR_WARN("version save info not found:%d", rt);
+    if (OPRT_NOT_FOUND == rt) {
+        PR_DEBUG("No cached version info, syncing version to cloud.");
+    } else if (OPRT_OK != rt) {
+        PR_WARN("Read cached version info failed:%d, syncing version to cloud.", rt);
     }
 
     /* Compare the version info changed? */
     if (readbuf && readlen == version_len && memcmp(version_buffer, readbuf, version_len) == 0) {
-        PR_DEBUG("The verison unchanged, dont need sync.");
+        PR_DEBUG("The version unchanged, don't need sync.");
         core_free((uint8_t *)readbuf);
         core_free(version_buffer);
         return OPRT_OK;
