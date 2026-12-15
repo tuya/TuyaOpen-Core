@@ -861,7 +861,12 @@ OPERATE_RET __ai_parse_session_close_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
         }
 
         if (attr.type == AI_ATTR_SESSION_ID) {
-            close->id = attr.value.str;
+            if ((attr.length == 0) || (attr.length > AI_UUID_V4_LEN)) {
+                PR_ERR("close session id length invalid %d", attr.length);
+                return OPRT_INVALID_PARM;
+            }
+            memcpy(close->id, attr.value.str, attr.length);
+            close->id[attr.length] = '\0';
             PR_NOTICE("close session id:%s", close->id);
         } else if (attr.type == AI_ATTR_SESSION_CLOSE_ERR_CODE) {
             close->code = attr.value.u16;
@@ -870,7 +875,7 @@ OPERATE_RET __ai_parse_session_close_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
             PR_ERR("unknow attr type:%d", attr.type);
         }
     }
-    if (NULL == close->id) {
+    if ('\0' == close->id[0]) {
         PR_ERR("close session id was null");
         return OPRT_INVALID_PARM;
     }
@@ -893,7 +898,12 @@ OPERATE_RET __ai_parse_session_state_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
         }
 
         if (attr.type == AI_ATTR_SESSION_ID) {
-            state->id = attr.value.str;
+            if ((attr.length == 0) || (attr.length > AI_UUID_V4_LEN)) {
+                PR_ERR("state session id length invalid %d", attr.length);
+                return OPRT_INVALID_PARM;
+            }
+            memcpy(state->id, attr.value.str, attr.length);
+            state->id[attr.length] = '\0';
             PR_NOTICE("state session id:%s", state->id);
         } else if (attr.type == AI_ATTR_SESSION_STATE_CHANGE_CODE) {
             state->code = attr.value.u16;
@@ -905,7 +915,7 @@ OPERATE_RET __ai_parse_session_state_attr(CHAR_T *de_buf, UINT_T attr_len, AI_SE
             PR_ERR("unknow attr type:%d", attr.type);
         }
     }
-    if (NULL == state->id) {
+    if ('\0' == state->id[0]) {
         PR_ERR("session state id was null");
         return OPRT_INVALID_PARM;
     }
@@ -1222,7 +1232,8 @@ OPERATE_RET __ai_biz_recv_handle(CHAR_T *data, UINT_T len, AI_FRAG_FLAG frag)
         } else if (type == AI_PT_SESSION_STATE_CHANGE) {
             AI_SESSION_STATE_ATTR_T *state = &attr_info.value.state;
             if (state->code == AI_CODE_AGENT_TOKEN_EXPIRED) {
-                PR_NOTICE("agent token expired");
+                PR_NOTICE("agent token expired, close session:%s", state->id);
+                return __ai_biz_session_destory(state->id, AI_CODE_AGENT_TOKEN_EXPIRED, FALSE);
             }
             return OPRT_OK;
         }
