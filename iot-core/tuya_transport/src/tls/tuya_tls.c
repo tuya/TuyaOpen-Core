@@ -790,7 +790,7 @@ int tuya_tls_read(tuya_tls_hander tls_handler, uint8_t *buf, uint32_t len)
     if (t1 - t0 >= 200ULL) {
         PR_WARN("tls read mutex wait %ums", (unsigned)(t1 - t0));
     }
-    if (t2 - t1 >= 500ULL) {
+    if (t2 - t1 >= 500ULL && value < 0 && value != MBEDTLS_ERR_SSL_WANT_READ && value != MBEDTLS_ERR_SSL_WANT_WRITE) {
         PR_WARN("tls ssl_read took %ums (len %u) ret=%d", (unsigned)(t2 - t1), (unsigned)len, value);
     }
 
