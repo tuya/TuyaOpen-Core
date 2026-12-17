@@ -61,7 +61,9 @@ static int __tls_transporter_recv_cb(void *ctx, unsigned char *buf, size_t len)
     int ret = tuya_transporter_read(tls_transporter->tcp_transporter, buf, len, tls_transporter->read_timeout);
     uint64_t elapsed = core_system_get_millisecond() - t0;
 
-    if (elapsed >= 500ULL) {
+    uint64_t warn_threshold =
+        (tls_transporter->read_timeout > 0) ? ((uint64_t)tls_transporter->read_timeout + 500ULL) : 500ULL;
+    if (elapsed >= warn_threshold) {
         PR_WARN("tls bio recv took %ums (timeout %d) ret=%d", (unsigned)elapsed, tls_transporter->read_timeout, ret);
     }
     if (ret == OPRT_RESOURCE_NOT_READY) {

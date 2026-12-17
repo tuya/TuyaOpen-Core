@@ -716,8 +716,11 @@ STATIC OPERATE_RET __ai_text_recv_cb(AI_BIZ_ATTR_INFO_T *attr, AI_BIZ_HEAD_INFO_
 
     ty_cJSON *root = NULL;
     if (head->data_type == AI_BIZ_DATA_TYPE_BYTE) {
-        if ((0 == head->len) || (!data)) {
-            PR_ERR("invalid text data %p %d", data, head->len);
+        if (0 == head->len) {
+            if (head->stream_flag == AI_STREAM_END) {
+                return OPRT_OK;
+            }
+            PR_DEBUG("empty text data %p flag:%d", data, head->stream_flag);
             return OPRT_OK;
         }
         root = ty_cJSON_ParseWithLengthOpts((CHAR_T *)data, head->len, NULL, 0);
