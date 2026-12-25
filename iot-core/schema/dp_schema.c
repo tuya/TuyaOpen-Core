@@ -1585,6 +1585,8 @@ static OPERATE_RET dp_node_parse(char *schema_json, dp_node_pos_t *nodepos, uint
             }
         } else if (!strcmp(child->valuestring, "enum")) {
             dp_desc->prop_tp = PROP_ENUM;
+            prop->prop_enum.cnt = 0;
+            prop->prop_enum.pp_enum = NULL;
             child = cJSON_GetObjectItem(item, "range");
             if (NULL == child) {
                 PR_ERR("get range null");
@@ -1670,10 +1672,10 @@ static void dp_schema_free(dp_schema_t *schema)
             }
         } else if (node->desc.prop_tp == PROP_ENUM) {
             dp_prop_enum_t *prop = &node->prop.prop_enum;
-            for (int j = 0; j < prop->cnt; j++) {
-                core_free(prop->pp_enum[j]);
-            }
             if (prop->pp_enum) {
+                for (int j = 0; j < prop->cnt; j++) {
+                    core_free(prop->pp_enum[j]);
+                }
                 core_free(prop->pp_enum);
             }
         }
