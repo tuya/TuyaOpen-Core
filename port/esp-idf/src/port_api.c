@@ -50,10 +50,6 @@
  * dispatch and never calls this layer's symbols directly. */
 #include "port_memory.h"
 
-#define PORT_SEM_WAIT_FOREVER 0xFFFFFFFF
-
-#define PORT_QUEUE_WAIT_FOREVER 0xFFFFFFFF
-
 typedef void (*THREAD_FUNC_T)(void *);
 
 /* esp-idf does not automatically -include sdkconfig.h (its path is in the
@@ -69,8 +65,20 @@ typedef void (*THREAD_FUNC_T)(void *);
 #include "esp_system.h"
 #include "esp_timer.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+/* Round finite waits up, reserving portMAX_DELAY for the explicit forever sentinel. */
+static inline TickType_t port_wait_ticks(uint32_t timeout_ms)
+{
+    if (timeout_ms == UINT32_MAX) {
+        return portMAX_DELAY;
+    }
+
+    uint64_t ticks = ((uint64_t)timeout_ms * configTICK_RATE_HZ + 999U) / 1000U;
+    return ticks >= portMAX_DELAY ? portMAX_DELAY - 1 : (TickType_t)ticks;
+}
 
 /* ---------------------------------------------------------------------------
  * log output implementation: placed first in the card because it is used early
@@ -254,7 +262,6 @@ static OPERATE_RET __semaphore_wait(const SEM_HANDLE handle, const uint32_t time
     }
 
     BaseType_t ret;
-    TickType_t xTicksToWait = portMAX_DELAY;
 
     if (pdTRUE == xPortInIsrContext()) {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -263,10 +270,7 @@ static OPERATE_RET __semaphore_wait(const SEM_HANDLE handle, const uint32_t time
             portYIELD_FROM_ISR();
         }
     } else {
-        if (timeout < PORT_SEM_WAIT_FOREVER) {
-            xTicksToWait = pdMS_TO_TICKS(timeout);
-        }
-        ret = xSemaphoreTake((SemaphoreHandle_t)handle, xTicksToWait);
+        ret = xSemaphoreTake((SemaphoreHandle_t)handle, port_wait_ticks(timeout));
     }
 
     if (pdTRUE != ret) {
@@ -610,7 +614,6 @@ static OPERATE_RET __queue_post(const QUEUE_HANDLE handle, void *data, uint32_t 
     }
 
     BaseType_t ret;
-    TickType_t xTicksToWait = portMAX_DELAY;
 
     if (pdTRUE == xPortInIsrContext()) {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -619,10 +622,7 @@ static OPERATE_RET __queue_post(const QUEUE_HANDLE handle, void *data, uint32_t 
             portYIELD_FROM_ISR();
         }
     } else {
-        if (timeout < PORT_QUEUE_WAIT_FOREVER) {
-            xTicksToWait = pdMS_TO_TICKS(timeout);
-        }
-        ret = xQueueSend((QueueHandle_t)handle, data, xTicksToWait);
+        ret = xQueueSend((QueueHandle_t)handle, data, port_wait_ticks(timeout));
     }
 
     if (pdPASS != ret) {
@@ -648,7 +648,6 @@ static OPERATE_RET __queue_fetch(const QUEUE_HANDLE handle, void *msg, uint32_t 
     }
 
     BaseType_t ret;
-    TickType_t xTicksToWait = portMAX_DELAY;
 
     if (pdTRUE == xPortInIsrContext()) {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -657,10 +656,7 @@ static OPERATE_RET __queue_fetch(const QUEUE_HANDLE handle, void *msg, uint32_t 
             portYIELD_FROM_ISR();
         }
     } else {
-        if (timeout < PORT_QUEUE_WAIT_FOREVER) {
-            xTicksToWait = pdMS_TO_TICKS(timeout);
-        }
-        ret = xQueueReceive((QueueHandle_t)handle, msg, xTicksToWait);
+        ret = xQueueReceive((QueueHandle_t)handle, msg, port_wait_ticks(timeout));
     }
 
     if (pdPASS != ret) {
