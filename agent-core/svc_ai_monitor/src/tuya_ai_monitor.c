@@ -42,6 +42,12 @@
 #define AI_MONITOR_DIR_ACK 2 // Device ack to client
 #define AI_MONITOR_DIR_MAX 3 // Maximum direction type
 
+#if defined(AI_VERSION) && (0x01 == AI_VERSION)
+#define AI_MONITOR_ATTR_HDR_LEN (SIZEOF(AI_ATTR_TYPE) + SIZEOF(AI_ATTR_PT) + SIZEOF(UINT_T))
+#else
+#define AI_MONITOR_ATTR_HDR_LEN (SIZEOF(AI_ATTR_TYPE) + SIZEOF(USHORT_T))
+#endif
+
 #pragma pack(1)
 typedef struct {
     uint32_t         magic;         // magic number for frame synchronization
@@ -89,6 +95,7 @@ STATIC OPERATE_RET          __init_client(ai_monitor_client_t *client, int fd, T
 STATIC VOID                 __cleanup_client(ai_monitor_client_t *client);
 STATIC ai_monitor_client_t *__find_client_by_fd(int fd);
 STATIC OPERATE_RET          __parse_pkg(ai_monitor_client_t *client, char *data, uint32_t len);
+STATIC BOOL_T               __attr_buf_is_valid(CONST CHAR_T *buf, UINT_T len);
 STATIC VOID                 __accept_handler(int32_t server_sock);
 STATIC VOID                 __accept_err(int fd);
 STATIC VOID                 __socket_read_handler(int32_t sock);
@@ -371,6 +378,38 @@ STATIC OPERATE_RET __handle_event(ai_monitor_client_t *client, AI_EVENT_ATTR_T *
     return OPRT_OK;
 }
 
+STATIC BOOL_T __attr_buf_is_valid(CONST CHAR_T *buf, UINT_T len)
+{
+    UINT_T offset = 0;
+
+    if (NULL == buf) {
+        return FALSE;
+    }
+
+    while (offset < len) {
+        if (len - offset < AI_MONITOR_ATTR_HDR_LEN) {
+            return FALSE;
+        }
+
+        UINT_T value_len = 0;
+#if defined(AI_VERSION) && (0x01 == AI_VERSION)
+        memcpy(&value_len, buf + offset + SIZEOF(AI_ATTR_TYPE) + SIZEOF(AI_ATTR_PT), SIZEOF(UINT_T));
+        value_len = UNI_NTOHL(value_len);
+#else
+        USHORT_T value_len_u16 = 0;
+        memcpy(&value_len_u16, buf + offset + SIZEOF(AI_ATTR_TYPE), SIZEOF(USHORT_T));
+        value_len = UNI_NTOHS(value_len_u16);
+#endif
+        offset += AI_MONITOR_ATTR_HDR_LEN;
+        if (value_len > len - offset) {
+            return FALSE;
+        }
+        offset += value_len;
+    }
+
+    return offset == len;
+}
+
 /**
  * @brief Parse protocol frame
  */
@@ -386,25 +425,39 @@ STATIC OPERATE_RET __parse_pkg(ai_monitor_client_t *client, char *data, uint32_t
     AI_ATTR_FLAG       attr_flag = head->attribute_flag;
     uint32_t           attr_len  = 0;
     uint32_t           offset    = SIZEOF(AI_PAYLOAD_HEAD_T);
-    char              *payload, *attr_buf;
+    char              *payload   = NULL;
+    char              *attr_buf  = NULL;
 
     if (type == AI_PT_PING) {
         // parse attr
         AI_ATTRIBUTE_T attr      = {0};
         uint64_t       client_ts = 0;
-        if (head->attribute_flag != AI_HAS_ATTR) {
+        if (attr_flag != AI_HAS_ATTR) {
             PR_ERR("ai ping packet has no attribute");
             return OPRT_COM_ERROR;
+        }
+        if (len - offset < SIZEOF(attr_len)) {
+            PR_ERR("ai ping packet truncated before attr length");
+            return OPRT_INVALID_PARM;
         }
         memcpy(&attr_len, data + offset, SIZEOF(attr_len));
         attr_len = UNI_NTOHL(attr_len);
         offset += SIZEOF(attr_len);
+        if (attr_len > len - offset) {
+            PR_ERR("ai ping attr length exceeds packet: attr_len=%u, remain=%u", attr_len, len - offset);
+            return OPRT_INVALID_PARM;
+        }
         attr_buf = data + offset;
-        offset += attr_len;
+        if (!__attr_buf_is_valid(attr_buf, attr_len)) {
+            PR_ERR("ai ping attr buffer invalid");
+            return OPRT_INVALID_PARM;
+        }
+
         // parse attributes
-        while (offset < attr_len) {
+        UINT_T attr_off = 0;
+        while (attr_off < attr_len) {
             memset(&attr, 0, SIZEOF(AI_ATTRIBUTE_T));
-            rt = tuya_ai_get_attr_value(attr_buf, &offset, &attr);
+            rt = tuya_ai_get_attr_value(attr_buf, &attr_off, &attr);
             if (OPRT_OK != rt) {
                 PR_ERR("get attr value failed, rt:%d", rt);
                 return rt;
@@ -425,11 +478,23 @@ STATIC OPERATE_RET __parse_pkg(ai_monitor_client_t *client, char *data, uint32_t
         attr_info.flag = attr_flag;
         attr_info.type = type;
         if (attr_flag == AI_HAS_ATTR) {
+            if (len - offset < SIZEOF(attr_len)) {
+                PR_ERR("ai event packet truncated before attr length");
+                return OPRT_INVALID_PARM;
+            }
             memcpy(&attr_len, data + offset, SIZEOF(attr_len));
             attr_len = UNI_NTOHL(attr_len);
             offset += SIZEOF(attr_len);
+            if (attr_len > len - offset) {
+                PR_ERR("ai event attr length exceeds packet: attr_len=%u, remain=%u", attr_len, len - offset);
+                return OPRT_INVALID_PARM;
+            }
             attr_buf = data + offset;
-            rt       = tuya_ai_parse_event_attr(attr_buf, attr_len, &attr_info.value.event);
+            if (!__attr_buf_is_valid(attr_buf, attr_len)) {
+                PR_ERR("ai event attr buffer invalid");
+                return OPRT_INVALID_PARM;
+            }
+            rt = tuya_ai_parse_event_attr(attr_buf, attr_len, &attr_info.value.event);
             if (OPRT_OK != rt) {
                 PR_ERR("parse event attr failed, rt:%d", rt);
                 return rt;
@@ -437,7 +502,18 @@ STATIC OPERATE_RET __parse_pkg(ai_monitor_client_t *client, char *data, uint32_t
             offset += attr_len;
         }
 
-        offset += SIZEOF(uint32_t);
+#if defined(AI_VERSION) && (0x01 == AI_VERSION)
+        if (len - offset < SIZEOF(UINT_T)) {
+            PR_ERR("ai event packet truncated before event head");
+            return OPRT_INVALID_PARM;
+        }
+        offset += SIZEOF(UINT_T);
+#endif
+        if (len - offset < SIZEOF(AI_EVENT_HEAD_T)) {
+            PR_ERR("ai event packet truncated: payload_len=%u, head_len=%u", len - offset,
+                   (UINT_T)SIZEOF(AI_EVENT_HEAD_T));
+            return OPRT_INVALID_PARM;
+        }
         payload = data + offset;
 
         // handle event
@@ -452,7 +528,10 @@ STATIC int __find_sync_frame(CONST uint8_t *data, uint32_t len)
 {
     // Search for magic number
     uint32_t magic = UNI_HTONL(AI_MONITOR_MAGIC);
-    for (uint32_t offset = 0; offset <= len; offset++) {
+    if (NULL == data || len < sizeof(magic)) {
+        return OPRT_NOT_FOUND;
+    }
+    for (uint32_t offset = 0; offset <= len - sizeof(magic); offset++) {
         if (memcmp(data + offset, &magic, sizeof(magic)) == 0) {
             return offset; // Found sync frame
         }
