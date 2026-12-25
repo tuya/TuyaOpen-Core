@@ -321,6 +321,18 @@ static OPERATE_RET __semaphore_create_init(SEM_HANDLE *handle, const uint32_t se
     return OPRT_OK;
 }
 
+/* sem_timedwait and the default pthread condition variables use CLOCK_REALTIME. */
+static void set_timeout(struct timespec *abstime, uint32_t wait_ms)
+{
+    clock_gettime(CLOCK_REALTIME, abstime);
+    abstime->tv_sec += wait_ms / 1000;
+    abstime->tv_nsec += (wait_ms % 1000) * 1000000L;
+    if (abstime->tv_nsec >= 1000000000L) {
+        abstime->tv_nsec -= 1000000000L;
+        abstime->tv_sec++;
+    }
+}
+
 /**
 * @brief Wait semaphore
 *
@@ -342,17 +354,12 @@ static OPERATE_RET __semaphore_wait(const SEM_HANDLE handle, const uint32_t time
 
     int ret;
     if (timeout == PORT_SEM_WAIT_FOREVER) {
-        ret = sem_wait(&sem_manage->sem);
+        do {
+            ret = sem_wait(&sem_manage->sem);
+        } while (ret == -1 && errno == EINTR);
     } else {
-        struct timespec ts = {0, 0};
-
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += (timeout / 1000);
-        ts.tv_nsec += ((timeout % 1000) * 1000000);
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec += ts.tv_nsec / 1000000000;
-            ts.tv_nsec = ts.tv_nsec % 1000000000;
-        }
+        struct timespec ts;
+        set_timeout(&ts, timeout);
 
         while ((ret = sem_timedwait(&sem_manage->sem, &ts)) == -1 && errno == EINTR) {
             continue; /* Restart if interrupted by handler */
@@ -728,32 +735,27 @@ typedef struct rpa_queue_t {
 } rpa_queue_t;
 
 #define RPA_WAIT_NONE 0
-#define RPA_WAIT_FOREVER -1
+#define RPA_WAIT_FOREVER PORT_QUEUE_WAIT_FOREVER
 
 #define rpa_queue_full(queue) ((queue)->nelts == (queue)->bounds)
 #define rpa_queue_empty(queue) ((queue)->nelts == 0)
 
-static void set_timeout(struct timespec *abstime, int wait_ms)
-{
-    clock_gettime(CLOCK_REALTIME, abstime);
-    /* add seconds */
-    abstime->tv_sec += (wait_ms / 1000);
-    /* add and carry microseconds */
-    long ms = abstime->tv_nsec / 1000000L;
-    ms += wait_ms % 1000;
-    while (ms > 1000) {
-        ms -= 1000;
-        abstime->tv_sec += 1;
-    }
-    abstime->tv_nsec = ms * 1000000L;
-}
-
 static void rpa_queue_destroy(rpa_queue_t *queue)
 {
-    /* Ignore errors here, we can't do anything about them anyway. */
+    /* The caller has stopped all users. Only live slots still own message copies. */
+    while (!rpa_queue_empty(queue)) {
+        free(queue->data[queue->out]);
+        queue->out = (queue->out + 1) % queue->bounds;
+        queue->nelts--;
+    }
     pthread_cond_destroy(queue->not_empty);
     pthread_cond_destroy(queue->not_full);
     pthread_mutex_destroy(queue->one_big_mutex);
+    free(queue->not_full);
+    free(queue->not_empty);
+    free(queue->one_big_mutex);
+    free(queue->data);
+    free(queue);
 }
 
 static BOOL_T rpa_queue_create(rpa_queue_t **q, uint32_t queue_capacity)
@@ -803,8 +805,7 @@ static BOOL_T rpa_queue_create(rpa_queue_t **q, uint32_t queue_capacity)
     }
     not_full_inited = true;
 
-    /* Set all the data in the queue to NULL */
-    queue->data = malloc(queue_capacity * sizeof(void *));
+    queue->data = calloc(queue_capacity, sizeof(void *));
     if (queue->data == NULL) {
         goto error;
     }
@@ -837,6 +838,9 @@ error:
     return false;
 }
 
+/* Push/pop transfer ownership when they update the ring. A later notification
+ * failure must not report a failed transfer: the caller would free a queued
+ * buffer or lose a dequeued one. */
 static BOOL_T rpa_queue_trypush(rpa_queue_t *queue, void *data)
 {
     BOOL_T rv;
@@ -863,18 +867,14 @@ static BOOL_T rpa_queue_trypush(rpa_queue_t *queue, void *data)
     queue->nelts++;
 
     if (queue->empty_waiters) {
-        rv = pthread_cond_signal(queue->not_empty);
-        if (rv != 0) {
-            pthread_mutex_unlock(queue->one_big_mutex);
-            return false;
-        }
+        (void)pthread_cond_signal(queue->not_empty);
     }
 
     pthread_mutex_unlock(queue->one_big_mutex);
     return true;
 }
 
-static BOOL_T rpa_queue_timedpush(rpa_queue_t *queue, void *data, int wait_ms)
+static BOOL_T rpa_queue_timedpush(rpa_queue_t *queue, void *data, uint32_t wait_ms)
 {
     BOOL_T rv;
 
@@ -928,11 +928,7 @@ static BOOL_T rpa_queue_timedpush(rpa_queue_t *queue, void *data, int wait_ms)
     queue->nelts++;
 
     if (queue->empty_waiters) {
-        rv = pthread_cond_signal(queue->not_empty);
-        if (rv != 0) {
-            pthread_mutex_unlock(queue->one_big_mutex);
-            return false;
-        }
+        (void)pthread_cond_signal(queue->not_empty);
     }
 
     pthread_mutex_unlock(queue->one_big_mutex);
@@ -965,18 +961,14 @@ static BOOL_T rpa_queue_trypop(rpa_queue_t *queue, void **data)
         queue->out -= queue->bounds;
     }
     if (queue->full_waiters) {
-        rv = pthread_cond_signal(queue->not_full);
-        if (rv != 0) {
-            pthread_mutex_unlock(queue->one_big_mutex);
-            return false;
-        }
+        (void)pthread_cond_signal(queue->not_full);
     }
 
     pthread_mutex_unlock(queue->one_big_mutex);
     return true;
 }
 
-static BOOL_T rpa_queue_timedpop(rpa_queue_t *queue, void **data, int wait_ms)
+static BOOL_T rpa_queue_timedpop(rpa_queue_t *queue, void **data, uint32_t wait_ms)
 {
     BOOL_T rv;
 
@@ -1031,11 +1023,7 @@ static BOOL_T rpa_queue_timedpop(rpa_queue_t *queue, void **data, int wait_ms)
         queue->out -= queue->bounds;
     }
     if (queue->full_waiters) {
-        rv = pthread_cond_signal(queue->not_full);
-        if (rv != 0) {
-            pthread_mutex_unlock(queue->one_big_mutex);
-            return false;
-        }
+        (void)pthread_cond_signal(queue->not_full);
     }
 
     pthread_mutex_unlock(queue->one_big_mutex);
@@ -1060,7 +1048,7 @@ static OPERATE_RET __queue_create_init(QUEUE_HANDLE *handle, int msgsize, int ms
 {
     PORT_QUEUE_T *queue = NULL;
 
-    if ((NULL == handle) || (0 == msgsize) || (0 == msgcount)) {
+    if ((NULL == handle) || (msgsize <= 0) || (msgcount <= 0)) {
         return OPRT_INVALID_PARM;
     }
 
@@ -1070,6 +1058,7 @@ static OPERATE_RET __queue_create_init(QUEUE_HANDLE *handle, int msgsize, int ms
     }
 
     if (!rpa_queue_create(&queue->queue, msgcount)) {
+        free(queue);
         return OPRT_OS_ADAPTER_QUEUE_CREAT_FAILED;
     }
     queue->msgsize = msgsize;
@@ -1095,7 +1084,6 @@ static OPERATE_RET __queue_post(const QUEUE_HANDLE handle, void *data, uint32_t 
     }
 
     PORT_QUEUE_T *queue = (PORT_QUEUE_T *)handle;
-    int wait_ms = 0;
 
     void *buf = (void *)malloc(queue->msgsize);
     if (NULL == buf) {
@@ -1104,13 +1092,8 @@ static OPERATE_RET __queue_post(const QUEUE_HANDLE handle, void *data, uint32_t 
 
     memcpy(buf, (void *)data, queue->msgsize);
 
-    if (timeout == PORT_QUEUE_WAIT_FOREVER) {
-        wait_ms = RPA_WAIT_FOREVER;
-    } else {
-        wait_ms = timeout;
-    }
-
-    if (!rpa_queue_timedpush(queue->queue, buf, wait_ms)) {
+    if (!rpa_queue_timedpush(queue->queue, buf, timeout)) {
+        free(buf);
         return OPRT_OS_ADAPTER_QUEUE_SEND_FAIL;
     }
 
@@ -1134,15 +1117,8 @@ static OPERATE_RET __queue_fetch(const QUEUE_HANDLE handle, void *msg, uint32_t 
 
     PORT_QUEUE_T *queue = (PORT_QUEUE_T *)handle;
     void *buf = NULL;
-    int wait_ms;
 
-    if (timeout == PORT_QUEUE_WAIT_FOREVER) {
-        wait_ms = RPA_WAIT_FOREVER;
-    } else {
-        wait_ms = timeout;
-    }
-
-    if (!rpa_queue_timedpop(queue->queue, (void **)&buf, wait_ms)) {
+    if (!rpa_queue_timedpop(queue->queue, &buf, timeout)) {
         return OPRT_OS_ADAPTER_QUEUE_RECV_FAIL;
     }
 
