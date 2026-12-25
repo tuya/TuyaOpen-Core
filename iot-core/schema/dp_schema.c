@@ -1578,12 +1578,15 @@ static OPERATE_RET dp_node_parse(char *schema_json, dp_node_pos_t *nodepos, uint
             prop->prop_str.cur_len = 0;
             op_ret = core_mutex_create_init(&prop->prop_str.dp_str_mutex);
             if (OPRT_OK != op_ret) {
+                prop->prop_str.dp_str_mutex = NULL;
                 PR_ERR("mutex init fail:%d", op_ret);
                 op_ret = OPRT_CR_MUTEX_ERR;
                 goto __exit;
             }
         } else if (!strcmp(child->valuestring, "enum")) {
             dp_desc->prop_tp = PROP_ENUM;
+            prop->prop_enum.cnt = 0;
+            prop->prop_enum.pp_enum = NULL;
             child = cJSON_GetObjectItem(item, "range");
             if (NULL == child) {
                 PR_ERR("get range null");
@@ -1603,7 +1606,7 @@ static OPERATE_RET dp_node_parse(char *schema_json, dp_node_pos_t *nodepos, uint
                 op_ret = OPRT_MALLOC_FAILED;
                 goto __exit;
             }
-            prop->prop_enum.cnt = num;
+            // Only count strings owned by the node so partial parsing can be unwound.
             for (i = 0; i < num; i++) {
                 cJSON *c_child = cJSON_GetArrayItem(child, i);
                 if (!cJSON_IsString(c_child)) {
@@ -1617,6 +1620,7 @@ static OPERATE_RET dp_node_parse(char *schema_json, dp_node_pos_t *nodepos, uint
                     op_ret = OPRT_MALLOC_FAILED;
                     goto __exit;
                 }
+                prop->prop_enum.cnt++;
             }
         } else if (!strcmp(child->valuestring, "bitmap")) {
             dp_desc->prop_tp = PROP_BITMAP;
@@ -1651,6 +1655,35 @@ __exit:
     }
 
     return op_ret;
+}
+
+// The schema and its nodes are zero-initialized before parsing.
+static void dp_schema_free(dp_schema_t *schema)
+{
+    for (int i = 0; i < schema->num; i++) {
+        dp_node_t *node = &schema->node[i];
+        if (node->desc.prop_tp == PROP_STR) {
+            dp_prop_str_t *str = &node->prop.prop_str;
+            if (str->value) {
+                core_free(str->value);
+            }
+            if (str->dp_str_mutex) {
+                core_mutex_release(str->dp_str_mutex);
+            }
+        } else if (node->desc.prop_tp == PROP_ENUM) {
+            dp_prop_enum_t *prop = &node->prop.prop_enum;
+            if (prop->pp_enum) {
+                for (int j = 0; j < prop->cnt; j++) {
+                    core_free(prop->pp_enum[j]);
+                }
+                core_free(prop->pp_enum);
+            }
+        }
+    }
+    if (schema->mutex) {
+        core_mutex_release(schema->mutex);
+    }
+    core_free(schema);
 }
 
 /**
@@ -1701,6 +1734,7 @@ int dp_schema_create(char *devid, char *schema_json, dp_schema_t **dp_schema_out
     memset(dp_schema, 0, sizeof(dp_schema_t) + nodenum * sizeof(dp_node_t));
     op_ret = core_mutex_create_init(&(dp_schema->mutex));
     if (OPRT_OK != op_ret) {
+        dp_schema->mutex = NULL;
         PR_ERR("mutex create fail:%d", op_ret);
         goto __exit;
     }
@@ -1731,8 +1765,7 @@ int dp_schema_create(char *devid, char *schema_json, dp_schema_t **dp_schema_out
     return OPRT_OK;
 
 __exit:
-    core_mutex_release(dp_schema->mutex);
-    core_free(dp_schema);
+    dp_schema_free(dp_schema);
     core_free(nodepos);
     return op_ret;
 }
@@ -1759,10 +1792,10 @@ int dp_schema_delete(char *devid)
         }
 
         if (0 == strcmp(devid, dsmgr->schema_list[i]->devid)) {
-            core_mutex_release(dsmgr->schema_list[i]->mutex);
-            core_free(dsmgr->schema_list[i]);
+            dp_schema_t *schema = dsmgr->schema_list[i];
             dsmgr->schema_list[i] = NULL;
             dsmgr->schema_num--;
+            dp_schema_free(schema);
             return OPRT_OK;
         }
     }
