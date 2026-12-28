@@ -570,7 +570,7 @@ OPERATE_RET http_iot_dns_get_root_ca(void)
     return op_ret;
 }
 
-static bool s_refresh_pending;
+static bool s_refresh_pending = false;
 
 /* The periodic query and the pending refresh run independently. Always
  * attempt both operations and report the first failure to the publisher. */
@@ -597,7 +597,7 @@ static int cert_refresh_resume(void *data)
     if (s_tuya_cert_mng.cert_query) {
         query_ret = core_sw_timer_start(s_tuya_cert_mng.cert_query, CERT_QUERY_INTERVAL, CORE_TIMER_CYCLE);
     }
-    if (__atomic_load_n(&s_refresh_pending, __ATOMIC_ACQUIRE)) {
+    if (iot_work_pending(&s_refresh_pending)) {
         refresh_ret = core_workq_start_delayed(s_tuya_cert_mng.tm_update_tls_url, CERT_RETRY_MS, LOOP_ONCE);
     }
 
@@ -620,7 +620,7 @@ static void __ty_tls_event_cb(tuya_tls_event_t event, void *p_args)
                 PR_DEBUG("get root ca err,rt:%d", rt);
             }
         } else if (__ty_is_tuya_public_url(p_url)) {
-            __atomic_store_n(&s_refresh_pending, true, __ATOMIC_RELEASE);
+            iot_work_mark_pending(&s_refresh_pending);
             if (iot_work_begin()) {
                 core_workq_start_delayed(s_tuya_cert_mng.tm_update_tls_url, 100, LOOP_ONCE);
                 iot_work_end();
@@ -649,7 +649,7 @@ static void __update_tls_url_cb(void *data)
         return;
     }
     PR_NOTICE("local cert expired. require New CA");
-    __atomic_store_n(&s_refresh_pending, false, __ATOMIC_RELEASE);
+    iot_work_take_pending(&s_refresh_pending);
     if (core_workq_schedule(WORKQ_SYSTEM, __update_endpoint_work, NULL) != OPRT_OK) {
         iot_work_end();
     }
@@ -844,7 +844,7 @@ void tuya_cert_manager_deinit(void)
     core_event_unsubscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key);
     core_event_unsubscribe(EVENT_IOT_SUSPEND, "cert_man", cert_refresh_suspend);
     core_event_unsubscribe(EVENT_IOT_RESUME, "cert_man", cert_refresh_resume);
-    __atomic_store_n(&s_refresh_pending, false, __ATOMIC_RELEASE);
+    iot_work_take_pending(&s_refresh_pending);
     if (s_tuya_cert_mng.cert_query) {
         core_sw_timer_delete(s_tuya_cert_mng.cert_query);
     }

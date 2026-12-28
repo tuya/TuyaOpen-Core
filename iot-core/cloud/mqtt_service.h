@@ -272,6 +272,10 @@ int tuya_mqtt_loop(tuya_mqtt_context_t *context);
  */
 int tuya_mqtt_destory(tuya_mqtt_context_t *context);
 
+#ifdef TUYA_IOT_INTERNAL
+bool tuya_mqtt_is_initialized(const tuya_mqtt_context_t *context);
+#endif
+
 /**
  * @brief Checks if the MQTT connection is established.
  *

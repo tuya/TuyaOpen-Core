@@ -596,6 +596,18 @@ static void test_event_errors(void)
     assert(meta_running && dp_running && resumed == 2);
 }
 
+/* Keep one worker active across a suspend request from the yield owner. */
+static void *hold_job(void *arg)
+{
+    sem_t *release = arg;
+    assert(iot_work_begin());
+    assert(!sem_post(&parked));
+    assert(!sem_wait(release));
+    assert(!iot_work_begin());
+    iot_work_end();
+    return NULL;
+}
+
 static void test_suspend_resume(void)
 {
     shared = true;
@@ -648,11 +660,17 @@ static void test_suspend_resume(void)
 #endif
     assert(!tuya_mqtt_client_publish_common(&client.mqctx, "sample", (const uint8_t *)"{}", 2, on_cancel, NULL, 100,
                                             true));
-    assert(iot_work_begin());
+    pthread_t worker;
+    sem_t release;
+    assert(!sem_init(&release, 0, 0));
+    assert(!pthread_create(&worker, NULL, hold_job, &release));
+    assert(!sem_wait(&parked));
     assert(!tuya_iot_suspend(&client));
     step();
     assert(!canceled && suspended == 2 && suspend_events == 2);
-    iot_work_end();
+    assert(!sem_post(&release));
+    assert(!pthread_join(worker, NULL));
+    assert(!sem_destroy(&release));
     lan_running = true;
     step();
     assert(canceled == 1 && suspended == 2 && suspend_events == 3);

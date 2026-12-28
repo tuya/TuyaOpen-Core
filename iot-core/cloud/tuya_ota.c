@@ -36,23 +36,43 @@ int tuya_ota_upgrade_status_report(tuya_ota_t *handle, int status);
 int tuya_ota_upgrade_progress_report(tuya_ota_t *handle, int percent);
 
 static tuya_ota_t *s_ota_ctx = NULL;
+static MUTEX_HANDLE s_ota_mutex = NULL;
 static bool s_ota_busy = false;
 
 bool iot_ota_busy(void)
 {
-    return __atomic_load_n(&s_ota_busy, __ATOMIC_ACQUIRE);
+    if (!s_ota_mutex) {
+        return false;
+    }
+    if (core_mutex_lock(s_ota_mutex) != OPRT_OK) {
+        return true;
+    }
+    bool busy = s_ota_busy;
+    core_mutex_unlock(s_ota_mutex);
+    return busy;
 }
 
 /* Reserve the context before reading it. A started upgrade keeps the
  * reservation until its worker finishes. */
 static bool ota_try_acquire(void)
 {
-    return !__atomic_exchange_n(&s_ota_busy, true, __ATOMIC_ACQ_REL);
+    if (core_mutex_lock(s_ota_mutex) != OPRT_OK) {
+        return false;
+    }
+    bool acquired = !s_ota_busy;
+    if (acquired) {
+        s_ota_busy = true;
+    }
+    core_mutex_unlock(s_ota_mutex);
+    return acquired;
 }
 
 static void ota_release(void)
 {
-    __atomic_store_n(&s_ota_busy, false, __ATOMIC_RELEASE);
+    if (core_mutex_lock(s_ota_mutex) == OPRT_OK) {
+        s_ota_busy = false;
+        core_mutex_unlock(s_ota_mutex);
+    }
 }
 
 static void file_download_event_cb(http_download_event_id_t id, http_download_event_t *event)
@@ -170,6 +190,11 @@ int tuya_ota_init(tuya_ota_config_t *config)
     if (!config || !config->client) {
         return OPRT_INVALID_PARM;
     }
+    /* Standalone OTA can start before IoT and outlive a client. */
+    if (!s_ota_mutex) {
+        int rt = OPRT_OK;
+        TUYA_CALL_ERR_RETURN(core_mutex_create_init(&s_ota_mutex));
+    }
     if (!ota_try_acquire()) {
         return OPRT_RESOURCE_NOT_READY;
     }
@@ -201,6 +226,9 @@ int iot_ota_detach(void *client)
 {
     if (!client) {
         return OPRT_INVALID_PARM;
+    }
+    if (!s_ota_mutex) {
+        return OPRT_OK;
     }
     if (!ota_try_acquire()) {
         return OPRT_RESOURCE_NOT_READY;
@@ -271,6 +299,9 @@ int tuya_ota_start(cJSON *upgrade)
         return OPRT_CJSON_GET_ERR;
     }
 
+    if (!s_ota_mutex) {
+        return OPRT_INVALID_PARM;
+    }
     if (!iot_work_begin()) {
         return OPRT_RESOURCE_NOT_READY;
     }

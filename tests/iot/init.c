@@ -165,6 +165,10 @@ static void test_ota(void)
     assert(tuya_ota_init(NULL) == OPRT_INVALID_PARM);
     assert(tuya_ota_init(&(tuya_ota_config_t){0}) == OPRT_INVALID_PARM);
     assert(tuya_ota_deinit(NULL) == OPRT_INVALID_PARM);
+    assert(!tuya_ota_deinit(&client));
+    failure = "ota_mutex";
+    assert(tuya_ota_init(&cfg) == OPRT_TIMEOUT);
+    failure = NULL;
     assert(!tuya_ota_init(&cfg));
     client.config.uuid = config.uuid;
     assert(tuya_ota_init(&cfg) == OPRT_RESOURCE_NOT_READY);
@@ -220,6 +224,8 @@ int __wrap_tuya_device_meta_add_number(const char *key, int value)
 int __real_core_mutex_create_init(MUTEX_HANDLE *);
 int __wrap_core_mutex_create_init(MUTEX_HANDLE *out)
 {
+    if (fail("state_mutex") || fail("ota_mutex"))
+        return OPRT_TIMEOUT;
     if (fail("dispatch_mutex") && mutexes == 1)
         return OPRT_TIMEOUT;
     int rt = __real_core_mutex_create_init(out);
@@ -271,9 +277,14 @@ int main(int argc, char **argv)
         test_ota();
         return 0;
     }
+    /* Activation is client data and can be queried before runtime setup. */
+    assert(tuya_iot_activated(&(tuya_iot_client_t){.is_activated = true}));
+    failure = "state_mutex";
+    assert(tuya_iot_init(&client, &config) == OPRT_TIMEOUT);
+    assert(!tuya_iot_client_get() && !semaphores && !count);
     failure = "tls";
     assert(tuya_iot_init(&client, &config) == OPRT_TIMEOUT);
-    /* Exclude persistent TLS and event runtime locks from client counts. */
+    /* Exclude persistent IoT, OTA, TLS and event runtime locks from client counts. */
     assert(!__real_tuya_tls_init());
     mutexes = 0;
     const char *steps[] = {"register", "region", "regist_key", "semaphore", "upgrade_timer",

@@ -1218,6 +1218,11 @@ int tuya_mqtt_destory(tuya_mqtt_context_t *context)
     return OPRT_OK;
 }
 
+bool tuya_mqtt_is_initialized(const tuya_mqtt_context_t *context)
+{
+    return context && MQTT_IS_INITED(context);
+}
+
 /**
  * @brief Checks if the MQTT connection is established.
  *

@@ -42,6 +42,8 @@ typedef struct LAN_SLOOP_S {
     sloop_sock_t *readers;
     TUYA_FD_SET_T *fd_sets;
     QUEUE_HANDLE queue;
+    bool running;
+    bool shared;
 } LAN_SLOOP_S, *P_LAN_SLOOP_S;
 #pragma pack()
 
@@ -53,8 +55,8 @@ typedef struct {
 } reader_update_t;
 
 static P_LAN_SLOOP_S g_sloop = NULL;
-static bool s_external_user;
-static bool s_running;
+/* The loop thread may exit while other services query its status. */
+static MUTEX_HANDLE s_loop_mutex = NULL;
 #define LAN_QUEUE_NUM 6
 
 #ifndef STACK_SIZE_LAN
@@ -90,7 +92,7 @@ static void __sock_select_err_handle()
     return;
 }
 
-void __ty_sock_loop_deinit(void)
+static void sock_loop_deinit(void)
 {
     if (NULL == g_sloop) {
         return;
@@ -102,12 +104,6 @@ void __ty_sock_loop_deinit(void)
             if (g_sloop->readers[idx].sock != -1) {
                 PR_DEBUG("deinit lan sock %d and close it", g_sloop->readers[idx].sock);
                 core_net_close(g_sloop->readers[idx].sock);
-                g_sloop->readers[idx].sock = -1;
-                g_sloop->readers[idx].pre_select = NULL;
-                g_sloop->readers[idx].read = NULL;
-                g_sloop->readers[idx].err = NULL;
-                g_sloop->readers[idx].quit = NULL;
-                g_sloop->cnt--;
             }
         }
         core_free(g_sloop->readers);
@@ -123,9 +119,7 @@ void __ty_sock_loop_deinit(void)
         core_thread_delete(g_sloop->thread);
     }
     core_free(g_sloop);
-    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_external_user, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_sloop, NULL, __ATOMIC_RELEASE);
+    g_sloop = NULL;
     PR_DEBUG("deinit sock loop success");
     return;
 }
@@ -285,14 +279,20 @@ void tuya_sock_loop_run(void *data)
     while (core_queue_fetch(g_sloop->queue, &queue_data, 0) == OPRT_OK) {
         apply_reader_update(&queue_data);
     }
-    __ty_sock_loop_deinit();
-
-    return;
+    if (core_mutex_lock(s_loop_mutex) == OPRT_OK) {
+        sock_loop_deinit();
+        core_mutex_unlock(s_loop_mutex);
+    }
 }
 
 BOOL_T tuya_sock_loop_shared(void)
 {
-    return __atomic_load_n(&s_external_user, __ATOMIC_ACQUIRE);
+    if (!s_loop_mutex || core_mutex_lock(s_loop_mutex) != OPRT_OK) {
+        return false;
+    }
+    bool shared = g_sloop && g_sloop->shared;
+    core_mutex_unlock(s_loop_mutex);
+    return shared;
 }
 
 /**
@@ -307,33 +307,16 @@ BOOL_T tuya_sock_loop_shared(void)
  *         - Other values: An error occurred during the socket loop
  * initialization.
  */
-OPERATE_RET tuya_sock_loop_init(void)
-{
-    if (!iot_work_begin()) {
-        return OPRT_RESOURCE_NOT_READY;
-    }
-    OPERATE_RET rt = tuya_sock_loop_init_lan();
-    if (rt == OPRT_OK) {
-        __atomic_store_n(&s_external_user, true, __ATOMIC_RELEASE);
-    }
-    iot_work_end();
-    return rt;
-}
-
-OPERATE_RET tuya_sock_loop_init_lan(void)
+static OPERATE_RET sock_loop_start(void)
 {
     OPERATE_RET op_ret = OPRT_OK;
     uint8_t idx = 0;
-    if (g_sloop) {
-        return tuya_get_sock_loop_terminate() ? OPRT_OK : OPRT_RESOURCE_NOT_READY;
-    }
-
     g_sloop = core_malloc(sizeof(LAN_SLOOP_S));
     if (NULL == g_sloop) {
         return OPRT_MALLOC_FAILED;
     }
     memset(g_sloop, 0, sizeof(LAN_SLOOP_S));
-    __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
+    g_sloop->running = true;
 
     op_ret = core_queue_create_init(&g_sloop->queue, sizeof(reader_update_t), LAN_QUEUE_NUM);
     if (OPRT_OK != op_ret) {
@@ -371,9 +354,42 @@ OPERATE_RET tuya_sock_loop_init_lan(void)
 Err:
     PR_DEBUG("init error");
 
-    __ty_sock_loop_deinit();
-
+    sock_loop_deinit();
     return op_ret;
+}
+
+static int sock_loop_init(bool external)
+{
+    int rt = OPRT_OK;
+    if (!s_loop_mutex) {
+        TUYA_CALL_ERR_RETURN(core_mutex_create_init(&s_loop_mutex));
+    }
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_loop_mutex));
+    if (!g_sloop) {
+        rt = sock_loop_start();
+    } else if (!g_sloop->running) {
+        rt = OPRT_RESOURCE_NOT_READY;
+    }
+    if (rt == OPRT_OK && external) {
+        g_sloop->shared = true;
+    }
+    core_mutex_unlock(s_loop_mutex);
+    return rt;
+}
+
+OPERATE_RET tuya_sock_loop_init(void)
+{
+    if (!iot_work_begin()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    int rt = sock_loop_init(true);
+    iot_work_end();
+    return rt;
+}
+
+OPERATE_RET tuya_sock_loop_init_lan(void)
+{
+    return sock_loop_init(false);
 }
 
 /**
@@ -424,7 +440,13 @@ OPERATE_RET tuya_unreg_lan_sock(int sock)
  */
 void tuya_sock_loop_disable(void)
 {
-    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
+    if (!s_loop_mutex || core_mutex_lock(s_loop_mutex) != OPRT_OK) {
+        return;
+    }
+    if (g_sloop) {
+        g_sloop->running = false;
+    }
+    core_mutex_unlock(s_loop_mutex);
 }
 
 /**
@@ -438,12 +460,22 @@ void tuya_sock_loop_disable(void)
  */
 BOOL_T tuya_get_sock_loop_terminate(void)
 {
-    return __atomic_load_n(&s_running, __ATOMIC_ACQUIRE);
+    if (!s_loop_mutex || core_mutex_lock(s_loop_mutex) != OPRT_OK) {
+        return false;
+    }
+    bool running = g_sloop && g_sloop->running;
+    core_mutex_unlock(s_loop_mutex);
+    return running;
 }
 
 BOOL_T tuya_sock_loop_is_inited(void)
 {
-    return __atomic_load_n(&g_sloop, __ATOMIC_ACQUIRE) != NULL;
+    if (!s_loop_mutex || core_mutex_lock(s_loop_mutex) != OPRT_OK) {
+        return false;
+    }
+    bool initialized = g_sloop != NULL;
+    core_mutex_unlock(s_loop_mutex);
+    return initialized;
 }
 
 /**

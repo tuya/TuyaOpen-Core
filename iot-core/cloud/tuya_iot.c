@@ -64,6 +64,9 @@
 #include "ble_mgr.h"
 #include "ble_netcfg.h"
 #endif
+
+#define UNBIND_WAIT_NET_SEC (10)
+
 typedef enum {
     STATE_IDLE,
     STATE_START,
@@ -89,68 +92,156 @@ typedef enum {
     STATE_RESUMING,
 } tuya_run_state_t;
 
-#define UNBIND_WAIT_NET_SEC (10)
+typedef enum {
+    SERVICES_RUNNING,
+    SERVICES_PAUSING, /* A failed dispatch may have paused only some subscribers. */
+    SERVICES_PAUSED,
+} tuya_iot_service_state_t;
 
-static tuya_iot_client_t *s_iot_client_solo;
+typedef struct {
+    tuya_iot_client_t *client;
+    MUTEX_HANDLE mutex;
+    unsigned int jobs;
+    SEM_HANDLE wake;
+    bool waiting;
+    tuya_iot_service_state_t services;
+} tuya_iot_runtime_t;
 
-static unsigned int s_jobs;
-static SEM_HANDLE s_wake;
-static bool s_waiting;
-/* A failed dispatch can leave some subscribers paused. Retry the event
- * from yield, or resume those subscribers on start after cancellation. */
-static enum { SERVICES_RUNNING, SERVICES_PAUSING, SERVICES_PAUSED } s_service_state;
+/* Workers can finish after the client stops, so the mutex and job count
+ * live across destroy/init. */
+static tuya_iot_runtime_t s_runtime = {
+    .client = NULL,
+    .mutex = NULL,
+    .jobs = 0,
+    .wake = NULL,
+    .waiting = false,
+    .services = SERVICES_RUNNING,
+};
 
-/* Requests can arrive from another thread or inside a synchronous callback.
- * Only advance the state if no request superseded the current yield step.
- * nextstate keeps the normal continuation across suspend and resume. */
-static tuya_run_state_t run_state(const tuya_iot_client_t *client)
+/* Like client initialization, first use of the shared runtime is serialized. */
+static int runtime_init(void)
 {
-    return __atomic_load_n(&client->state, __ATOMIC_SEQ_CST);
+    if (s_runtime.mutex) {
+        return OPRT_OK;
+    }
+    MUTEX_HANDLE mutex = NULL;
+    int rt = core_mutex_create_init(&mutex);
+    if (rt == OPRT_OK) {
+        s_runtime.mutex = mutex;
+    }
+    return rt;
 }
 
-static bool advance_state(tuya_iot_client_t *client, uint8_t from, tuya_run_state_t to)
+/* Return a negative error separately from the client's run states. */
+static int run_state(const tuya_iot_client_t *client)
 {
-    return __atomic_compare_exchange_n(&client->state, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    int state = client->state;
+    core_mutex_unlock(s_runtime.mutex);
+    return state;
+}
+
+/* A request from a callback or another thread supersedes the yield step. */
+static bool advance_state(tuya_iot_client_t *client, tuya_run_state_t from, tuya_run_state_t to)
+{
+    if (core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
+        return false;
+    }
+    bool changed = client->state == from;
+    if (changed) {
+        client->state = to;
+    }
+    core_mutex_unlock(s_runtime.mutex);
+    return changed;
+}
+
+/* Caller holds the state mutex. Standalone services can run without a client. */
+static bool suspending_locked(void)
+{
+    if (!s_runtime.client) {
+        return false;
+    }
+    tuya_run_state_t state = s_runtime.client->state;
+    return state == STATE_SUSPENDING || state == STATE_SUSPENDED || state == STATE_RESUMING;
 }
 
 bool iot_suspending(void)
 {
-    tuya_iot_client_t *client = tuya_iot_client_get();
-    if (!client) {
+    if (!s_runtime.mutex || core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
         return false;
     }
-    tuya_run_state_t state = run_state(client);
-    return state == STATE_SUSPENDING || state == STATE_SUSPENDED || state == STATE_RESUMING;
+    bool active = suspending_locked();
+    core_mutex_unlock(s_runtime.mutex);
+    return active;
 }
 
 void iot_work_end(void)
 {
-    __atomic_sub_fetch(&s_jobs, 1, __ATOMIC_SEQ_CST);
+    if (core_mutex_lock(s_runtime.mutex) == OPRT_OK) {
+        s_runtime.jobs--;
+        core_mutex_unlock(s_runtime.mutex);
+    }
 }
 
 bool iot_work_begin(void)
 {
-    /* Increment before checking admission so the owner either observes
-     * this reference or the worker observes the pending suspension. */
-    __atomic_add_fetch(&s_jobs, 1, __ATOMIC_SEQ_CST);
-    if (iot_suspending()) {
-        iot_work_end();
+    /* Standalone services may submit work before the first client. */
+    if (runtime_init() != OPRT_OK || core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
         return false;
     }
-    return true;
+    bool admitted = !suspending_locked();
+    if (admitted) {
+        s_runtime.jobs++;
+    }
+    core_mutex_unlock(s_runtime.mutex);
+    return admitted;
+}
+
+void iot_work_mark_pending(bool *pending)
+{
+    if (runtime_init() == OPRT_OK && core_mutex_lock(s_runtime.mutex) == OPRT_OK) {
+        *pending = true;
+        core_mutex_unlock(s_runtime.mutex);
+    }
+}
+
+bool iot_work_pending(const bool *pending)
+{
+    if (!s_runtime.mutex || core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
+        return false;
+    }
+    bool requested = *pending;
+    core_mutex_unlock(s_runtime.mutex);
+    return requested;
+}
+
+bool iot_work_take_pending(bool *pending)
+{
+    if (!s_runtime.mutex || core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
+        return false;
+    }
+    bool requested = *pending;
+    *pending = false;
+    core_mutex_unlock(s_runtime.mutex);
+    return requested;
 }
 
 static void wake_yield(void)
 {
-    if (__atomic_load_n(&s_waiting, __ATOMIC_SEQ_CST)) {
-        core_semaphore_post(s_wake);
+    if (core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
+        return;
     }
+    if (s_runtime.waiting) {
+        core_semaphore_post(s_runtime.wake);
+    }
+    core_mutex_unlock(s_runtime.mutex);
 }
 
 static int pause_services(tuya_iot_client_t *client, bool pause)
 {
     if (pause) {
-        s_service_state = SERVICES_PAUSING;
+        s_runtime.services = SERVICES_PAUSING;
         /* MQTT connected will rearm the upgrade check on the new link. */
         if (client->check_upgrade_timer) {
             int ret = core_sw_timer_stop(client->check_upgrade_timer);
@@ -167,13 +258,13 @@ static int pause_services(tuya_iot_client_t *client, bool pause)
             return ret;
         }
 #endif
-        if (s_service_state == SERVICES_RUNNING) {
+        if (s_runtime.services == SERVICES_RUNNING) {
             return OPRT_OK;
         }
     }
     int ret = core_event_publish(pause ? EVENT_IOT_SUSPEND : EVENT_IOT_RESUME, client);
     if (ret == OPRT_OK) {
-        s_service_state = pause ? SERVICES_PAUSED : SERVICES_RUNNING;
+        s_runtime.services = pause ? SERVICES_PAUSED : SERVICES_RUNNING;
     }
     return ret;
 }
@@ -309,11 +400,15 @@ static inline bool is_pid_changed(const tuya_iot_client_t *client)
            strcmp(client->activate.productkey, client->config.productkey) != 0;
 }
 
-static tuya_run_state_t schedule_reset(tuya_iot_client_t *client, tuya_reset_type_t type)
+static int schedule_reset(tuya_iot_client_t *client, tuya_reset_type_t type)
 {
     /* Finish the reset notification before waking a parked yield owner. */
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    tuya_run_state_t previous = client->state;
     client->reset_type = type;
-    tuya_run_state_t previous = __atomic_exchange_n(&client->state, STATE_RESET, __ATOMIC_SEQ_CST);
+    client->state = STATE_RESET;
+    core_mutex_unlock(s_runtime.mutex);
     client->event.id = TUYA_EVENT_RESET;
     client->event.type = TUYA_DATE_TYPE_INTEGER;
     client->event.value.asInteger = type;
@@ -873,6 +968,7 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
     if (!client || !config || !config->productkey || !config->uuid || !config->authkey) {
         return OPRT_INVALID_PARM;
     }
+    TUYA_CALL_ERR_RETURN(runtime_init());
     if (tuya_iot_client_get()) {
         return OPRT_RESOURCE_NOT_READY;
     }
@@ -936,7 +1032,9 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
     }
     client->state = STATE_IDLE;
     client->nextstate = STATE_IDLE;
-    __atomic_store_n(&s_iot_client_solo, client, __ATOMIC_RELEASE);
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    s_runtime.client = client;
+    core_mutex_unlock(s_runtime.mutex);
     return OPRT_OK;
 
 #if defined(ENABLE_DEVICE_TIMER) && (ENABLE_DEVICE_TIMER == 1)
@@ -1006,7 +1104,12 @@ int tuya_iot_stop(tuya_iot_client_t *client)
     if (!client) {
         return OPRT_INVALID_PARM;
     }
-    if (__atomic_exchange_n(&client->state, STATE_STOP, __ATOMIC_SEQ_CST) == STATE_SUSPENDED) {
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    bool suspended = client->state == STATE_SUSPENDED;
+    client->state = STATE_STOP;
+    core_mutex_unlock(s_runtime.mutex);
+    if (suspended) {
         wake_yield();
     }
     return OPRT_OK;
@@ -1025,34 +1128,36 @@ int tuya_iot_suspend(tuya_iot_client_t *client)
     if (iot_ota_busy() || tuya_sock_loop_shared()) {
         return OPRT_RESOURCE_NOT_READY;
     }
-    for (;;) {
-        tuya_run_state_t state = run_state(client);
-        switch (state) {
-        case STATE_SUSPENDING:
-        case STATE_SUSPENDED:
-            return OPRT_OK;
-        case STATE_START:
-        case STATE_NETWORK_CHECK:
-        case STATE_ENDPOINT_GET:
-        case STATE_ENDPOINT_UPDATE:
-        case STATE_ACTIVATING:
-        case STATE_STARTUP_UPDATE:
-        case STATE_MQTT_CONNECT_START:
-        case STATE_MQTT_CONNECTING:
-        case STATE_MQTT_YIELD:
-        case STATE_MQTT_RECONNECT:
-        case STATE_NETWORK_RECONNECT:
-            if (!tuya_iot_activated(client) || (state == STATE_START && is_pid_changed(client))) {
-                return OPRT_RESOURCE_NOT_READY;
-            }
-            if (advance_state(client, state, STATE_SUSPENDING)) {
-                return OPRT_OK;
-            }
-            break; /* yield advanced while we checked, re-evaluate the state */
-        default:
-            return OPRT_RESOURCE_NOT_READY;
+    /* Check and change state together so yield cannot advance in between. */
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    switch (client->state) {
+    case STATE_SUSPENDING:
+    case STATE_SUSPENDED:
+        break;
+    case STATE_START:
+    case STATE_NETWORK_CHECK:
+    case STATE_ENDPOINT_GET:
+    case STATE_ENDPOINT_UPDATE:
+    case STATE_ACTIVATING:
+    case STATE_STARTUP_UPDATE:
+    case STATE_MQTT_CONNECT_START:
+    case STATE_MQTT_CONNECTING:
+    case STATE_MQTT_YIELD:
+    case STATE_MQTT_RECONNECT:
+    case STATE_NETWORK_RECONNECT:
+        if (!client->is_activated || (client->state == STATE_START && is_pid_changed(client))) {
+            rt = OPRT_RESOURCE_NOT_READY;
+        } else {
+            client->state = STATE_SUSPENDING;
         }
+        break;
+    default:
+        rt = OPRT_RESOURCE_NOT_READY;
+        break;
     }
+    core_mutex_unlock(s_runtime.mutex);
+    return rt;
 }
 
 int tuya_iot_resume(tuya_iot_client_t *client)
@@ -1079,7 +1184,11 @@ static int rollback_suspend(tuya_iot_client_t *client, int reason)
 
 static int run_state_suspending(tuya_iot_client_t *client)
 {
-    if (__atomic_load_n(&s_jobs, __ATOMIC_SEQ_CST) != 0) {
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    bool busy = s_runtime.jobs != 0;
+    core_mutex_unlock(s_runtime.mutex);
+    if (busy) {
         core_system_sleep(10);
         return OPRT_OK;
     }
@@ -1088,20 +1197,20 @@ static int run_state_suspending(tuya_iot_client_t *client)
     if (tuya_sock_loop_shared()) {
         return rollback_suspend(client, OPRT_RESOURCE_NOT_READY);
     }
-    if (!s_wake) {
-        int ret = core_semaphore_create_init(&s_wake, 0, 1);
+    if (!s_runtime.wake) {
+        int ret = core_semaphore_create_init(&s_runtime.wake, 0, 1);
         if (ret != OPRT_OK) {
             return rollback_suspend(client, ret);
         }
     }
-    if (s_service_state == SERVICES_RUNNING) {
+    if (s_runtime.services == SERVICES_RUNNING) {
 #if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
         int ret = iot_ble_pause(true);
         if (ret != OPRT_OK) {
             return rollback_suspend(client, ret);
         }
 #endif
-        if (__atomic_load_n(&client->mqctx.is_inited, __ATOMIC_ACQUIRE) &&
+        if (tuya_mqtt_is_initialized(&client->mqctx) &&
             (tuya_mqtt_stop(&client->mqctx) != OPRT_OK || tuya_mqtt_connected(&client->mqctx))) {
             return OPRT_COM_ERROR; /* retry on the next yield */
         }
@@ -1109,7 +1218,7 @@ static int run_state_suspending(tuya_iot_client_t *client)
             return OPRT_OK; /* stop/reset from a disconnect callback */
         }
     }
-    if (s_service_state != SERVICES_PAUSED) {
+    if (s_runtime.services != SERVICES_PAUSED) {
         int status = pause_services(client, true);
         if (status != OPRT_OK) {
             return status;
@@ -1134,13 +1243,18 @@ static int run_state_suspending(tuya_iot_client_t *client)
 static int run_state_suspended(tuya_iot_client_t *client)
 {
     /* A manual driver can stop calling yield after the suspended event. */
-    int ret = OPRT_OK;
-    __atomic_store_n(&s_waiting, true, __ATOMIC_SEQ_CST);
-    while (run_state(client) == STATE_SUSPENDED && ret == OPRT_OK) {
-        ret = core_semaphore_wait_forever(s_wake);
+    int wait_ret = OPRT_OK;
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    while (client->state == STATE_SUSPENDED && wait_ret == OPRT_OK) {
+        s_runtime.waiting = true;
+        core_mutex_unlock(s_runtime.mutex);
+        wait_ret = core_semaphore_wait_forever(s_runtime.wake);
+        TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+        s_runtime.waiting = false;
     }
-    __atomic_store_n(&s_waiting, false, __ATOMIC_SEQ_CST);
-    return ret;
+    core_mutex_unlock(s_runtime.mutex);
+    return wait_ret;
 }
 
 static int run_state_resuming(tuya_iot_client_t *client)
@@ -1150,7 +1264,7 @@ static int run_state_resuming(tuya_iot_client_t *client)
         return ret;
     }
     /* Before MQTT init, continue exactly where startup left off. */
-    if (__atomic_load_n(&client->mqctx.is_inited, __ATOMIC_ACQUIRE)) {
+    if (tuya_mqtt_is_initialized(&client->mqctx)) {
         client->nextstate = STATE_NETWORK_RECONNECT;
     }
     if (!advance_state(client, STATE_RESUMING, client->nextstate)) {
@@ -1196,7 +1310,11 @@ int tuya_iot_reset(tuya_iot_client_t *client)
         ret = matop_service_client_reset(&client->matop);
     }
 
-    if (schedule_reset(client, TUYA_RESET_TYPE_FACTORY) == STATE_TOKEN_PENDING) {
+    int previous = schedule_reset(client, TUYA_RESET_TYPE_FACTORY);
+    if (previous < 0) {
+        return previous;
+    }
+    if (previous == STATE_TOKEN_PENDING) {
         client->token_get.result = OPRT_COM_ERROR;
         core_semaphore_post(client->token_get.sem);
     }
@@ -1219,20 +1337,26 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
         return OPRT_INVALID_PARM;
     }
 
-    if (__atomic_load_n(&s_waiting, __ATOMIC_SEQ_CST)) {
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    bool waiting = s_runtime.waiting;
+    core_mutex_unlock(s_runtime.mutex);
+    if (waiting) {
         return OPRT_RESOURCE_NOT_READY; /* stop and join the yield owner first */
     }
 
     /* A pending upgrade either owns OTA already or will see it detached.
      * Do not tear down any client resources if the worker is still active. */
-    int rt = iot_ota_detach(client);
+    rt = iot_ota_detach(client);
     if (rt != OPRT_OK) {
         return rt;
     }
-    __atomic_store_n(&client->state, STATE_EXIT, __ATOMIC_SEQ_CST);
-    if (s_wake) {
-        core_semaphore_release(s_wake);
-        s_wake = NULL;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    client->state = STATE_EXIT;
+    core_mutex_unlock(s_runtime.mutex);
+    if (s_runtime.wake) {
+        core_semaphore_release(s_runtime.wake);
+        s_runtime.wake = NULL;
     }
 
     /* Stop any running direct-MQTT bind worker before tearing down client
@@ -1279,10 +1403,12 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
     tuya_iot_dp_deinit();
     core_event_unsubscribe(EVENT_LINK_ACTIVATE, "iot", tuya_iot_token_activate_evt);
 
-    __atomic_store_n(&s_iot_client_solo, NULL, __ATOMIC_RELEASE);
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    s_runtime.client = NULL;
     client->state = STATE_IDLE;
     client->nextstate = STATE_IDLE;
     client->is_activated = false;
+    core_mutex_unlock(s_runtime.mutex);
 
     return OPRT_OK;
 }
@@ -1336,7 +1462,10 @@ int tuya_iot_yield(tuya_iot_client_t *client)
     }
 
     int rt = OPRT_OK;
-    tuya_run_state_t state = run_state(client);
+    int state = run_state(client);
+    if (state < 0) {
+        return state;
+    }
     switch (state) {
     case STATE_SUSPENDING:
         return run_state_suspending(client);
@@ -1482,7 +1611,12 @@ int tuya_iot_yield(tuya_iot_client_t *client)
         if (OPRT_OK != rt) {
             PR_WARN("tuya endpoint set error %d; need restart update", rt);
         }
-        __atomic_store_n(&client->is_activated, true, __ATOMIC_RELEASE);
+        int lock_ret = core_mutex_lock(s_runtime.mutex);
+        if (lock_ret != OPRT_OK) {
+            return lock_ret;
+        }
+        client->is_activated = true;
+        core_mutex_unlock(s_runtime.mutex);
 
         /* The device is now activated: serve the LAN immediately, without
          * waiting for MQTT (the cloud may be unreachable). */
@@ -1599,11 +1733,7 @@ int tuya_iot_yield(tuya_iot_client_t *client)
  */
 bool tuya_iot_activated(tuya_iot_client_t *client)
 {
-    if (client == NULL) {
-        return false;
-    }
-
-    return __atomic_load_n(&client->is_activated, __ATOMIC_ACQUIRE);
+    return client && client->is_activated;
 }
 
 /**
@@ -1618,11 +1748,18 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
 {
     PR_WARN("Activated data remove...");
 
-    if (client->is_activated != true) {
+    if (!client) {
+        return OPRT_INVALID_PARM;
+    }
+    int rt = OPRT_OK;
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(s_runtime.mutex));
+    bool activated = client->is_activated;
+    client->is_activated = false;
+    core_mutex_unlock(s_runtime.mutex);
+    if (!activated) {
         return OPRT_COM_ERROR;
     }
 
-    __atomic_store_n(&client->is_activated, false, __ATOMIC_RELEASE);
     tuya_lan_disable();
 #if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
     ble_netcfg_stop();
@@ -2008,7 +2145,12 @@ const char *tuya_iot_timezone_get(tuya_iot_client_t *client)
  */
 tuya_iot_client_t *tuya_iot_client_get(void)
 {
-    return __atomic_load_n(&s_iot_client_solo, __ATOMIC_ACQUIRE);
+    if (!s_runtime.mutex || core_mutex_lock(s_runtime.mutex) != OPRT_OK) {
+        return NULL;
+    }
+    tuya_iot_client_t *client = s_runtime.client;
+    core_mutex_unlock(s_runtime.mutex);
+    return client;
 }
 
 /**

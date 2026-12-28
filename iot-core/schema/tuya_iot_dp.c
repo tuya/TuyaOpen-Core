@@ -32,7 +32,7 @@
 #endif
 
 static DELAYED_WORK_HANDLE s_tmm_dp_sync = NULL;
-static bool s_sync_pending;
+static bool s_sync_pending = false;
 
 static int dp_sync_arm(uint32_t timeout_s);
 
@@ -45,7 +45,7 @@ static int dp_resume(void *data)
 {
     /* Resume callbacks run before new work is admitted. Rearm only the
      * pending retry, including one scheduled by MQTT disconnect. */
-    return __atomic_load_n(&s_sync_pending, __ATOMIC_ACQUIRE) ? dp_sync_arm(5) : OPRT_OK;
+    return iot_work_pending(&s_sync_pending) ? dp_sync_arm(5) : OPRT_OK;
 }
 
 int tuya_iot_dp_init(void)
@@ -65,7 +65,7 @@ void tuya_iot_dp_deinit(void)
 {
     core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_iot_dp", dp_suspend);
     core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_iot_dp", dp_resume);
-    __atomic_store_n(&s_sync_pending, false, __ATOMIC_RELEASE);
+    iot_work_take_pending(&s_sync_pending);
     if (s_tmm_dp_sync) {
         /* A dispatched timer may still reference the persistent handle. */
         core_workq_stop_delayed(s_tmm_dp_sync);
@@ -134,7 +134,7 @@ void tuya_iot_dp_sync_process(void *data)
 {
     if (iot_work_begin()) {
         /* Ignore a callback queued before the pending retry was cleared. */
-        if (__atomic_exchange_n(&s_sync_pending, false, __ATOMIC_ACQ_REL)) {
+        if (iot_work_take_pending(&s_sync_pending)) {
             dp_sync_process(tuya_iot_client_get());
         }
         iot_work_end();
@@ -155,7 +155,7 @@ void tuya_iot_dp_sync_process(void *data)
  */
 int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s)
 {
-    __atomic_store_n(&s_sync_pending, true, __ATOMIC_RELEASE);
+    iot_work_mark_pending(&s_sync_pending);
     return iot_suspending() ? OPRT_OK : dp_sync_arm(timeout_s);
 }
 

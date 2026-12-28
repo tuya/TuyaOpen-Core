@@ -292,6 +292,12 @@ int tuya_iot_resume(tuya_iot_client_t *client);
 /* Pair every admitted job with an end, including queue failures. */
 bool iot_work_begin(void);
 void iot_work_end(void);
+
+/* A deferred job has at most one pending request. The first worker to
+ * take it clears the flag. No work or callback runs under the mutex. */
+void iot_work_mark_pending(bool *pending);
+bool iot_work_pending(const bool *pending);
+bool iot_work_take_pending(bool *pending);
 bool iot_suspending(void);
 #endif
 

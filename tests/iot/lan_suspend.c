@@ -124,6 +124,9 @@ static void test_lan_init(void)
 
 int main(void)
 {
+    assert(!core_time_service_init());
+    assert(!tuya_sock_loop_is_inited() && !tuya_sock_loop_shared());
+    tuya_sock_loop_disable();
     test_lan_init();
     for (int i = 0; i < 20; i++) {
         closed = 0;
