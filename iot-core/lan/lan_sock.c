@@ -277,6 +277,15 @@ Err:
     }
 
     tuya_lan_exit();
+    /* Suspension can precede the first select. Account for readers whose
+     * registrations are still in the queue before closing the table. */
+    while (core_queue_fetch(g_sloop->queue, &queue_data, 0) == OPRT_OK) {
+        if (queue_data.read) {
+            __ty_add_sock_reader(queue_data);
+        } else {
+            __ty_del_sock_reader(queue_data.sock);
+        }
+    }
     __ty_sock_loop_deinit();
 
     return;
