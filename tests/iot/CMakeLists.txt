@@ -31,6 +31,9 @@ add_executable(lan_suspend lan_suspend.c)
 target_compile_options(lan_suspend PRIVATE -UNDEBUG -Wall)
 target_link_libraries(lan_suspend PRIVATE -Wl,--start-group ${TUYAOPEN_CORE_LIBS}
     $<TARGET_FILE:tuyaopen-port> -Wl,--end-group tuyaopen-port tuyaopen-headers pthread)
-target_link_options(lan_suspend PRIVATE -Wl,--wrap=core_thread_create_and_start -Wl,--wrap=core_net_close)
+foreach(fn IN ITEMS core_thread_create_and_start core_net_close core_net_socket_create core_net_set_reuse
+        core_net_bind core_net_listen core_net_select core_malloc core_queue_post)
+    target_link_options(lan_suspend PRIVATE "-Wl,--wrap=${fn}")
+endforeach()
 add_test(NAME lan_suspend COMMAND lan_suspend)
 set_tests_properties(lan_suspend PROPERTIES TIMEOUT 10)

@@ -40,9 +40,17 @@ typedef struct LAN_SLOOP_S {
     THREAD_HANDLE thread;
     int cnt;
     sloop_sock_t *readers;
+    TUYA_FD_SET_T *fd_sets;
     QUEUE_HANDLE queue;
 } LAN_SLOOP_S, *P_LAN_SLOOP_S;
 #pragma pack()
+
+/* Keep the TCP and UDP registrations together so a failed enqueue cannot
+ * leave a callback referencing a partially initialized LAN manager. */
+typedef struct {
+    sloop_sock_t reader;
+    sloop_sock_t second;
+} reader_update_t;
 
 static P_LAN_SLOOP_S g_sloop = NULL;
 static bool s_external_user;
@@ -105,6 +113,9 @@ void __ty_sock_loop_deinit(void)
         core_free(g_sloop->readers);
         g_sloop->readers = NULL;
     }
+    if (g_sloop->fd_sets) {
+        core_free(g_sloop->fd_sets);
+    }
     if (g_sloop->queue) {
         core_queue_free(g_sloop->queue);
     }
@@ -163,7 +174,7 @@ void __ty_del_sock_reader(int sock)
             PR_DEBUG("unreg lan sock %d and close it", sock);
             core_net_close(g_sloop->readers[idx].sock);
             g_sloop->readers[idx].sock = -1;
-            // g_sloop->readers[idx].pre_select = NULL;
+            g_sloop->readers[idx].pre_select = NULL;
             g_sloop->readers[idx].read = NULL;
             g_sloop->readers[idx].err = NULL;
             g_sloop->readers[idx].quit = NULL;
@@ -180,30 +191,29 @@ void __ty_del_sock_reader(int sock)
     return;
 }
 
+static void apply_reader_update(const reader_update_t *update)
+{
+    if (!update->reader.read) {
+        __ty_del_sock_reader(update->reader.sock);
+        return;
+    }
+    __ty_add_sock_reader(update->reader);
+    if (update->second.read) {
+        __ty_add_sock_reader(update->second);
+    }
+}
+
 void tuya_sock_loop_run(void *data)
 {
     int actv_cnt = 0;
     int idx = 0;
-    TUYA_FD_SET_T *rfds, *efds;
-    sloop_sock_t queue_data = {0};
-
-    rfds = core_malloc(sizeof(TUYA_FD_SET_T));
-    efds = core_malloc(sizeof(TUYA_FD_SET_T));
-    if (rfds == NULL || efds == NULL) {
-        PR_ERR("malloc err");
-        goto Err;
-    }
-    memset(rfds, 0, sizeof(TUYA_FD_SET_T));
-    memset(efds, 0, sizeof(TUYA_FD_SET_T));
+    TUYA_FD_SET_T *rfds = &g_sloop->fd_sets[0];
+    TUYA_FD_SET_T *efds = &g_sloop->fd_sets[1];
+    reader_update_t queue_data;
 
     while (tuya_get_sock_loop_terminate()) {
-        memset(&queue_data, 0, sizeof(sloop_sock_t));
-        if (core_queue_fetch(g_sloop->queue, &queue_data, 0) == 0) {
-            if (queue_data.read) {
-                __ty_add_sock_reader(queue_data);
-            } else {
-                __ty_del_sock_reader(queue_data.sock);
-            }
+        if (core_queue_fetch(g_sloop->queue, &queue_data, 0) == OPRT_OK) {
+            apply_reader_update(&queue_data);
         }
         for (idx = 0; idx < __ty_sock_get_reader_num(); idx++) {
             if (g_sloop->readers[idx].pre_select) {
@@ -269,23 +279,11 @@ void tuya_sock_loop_run(void *data)
         }
     }
 
-Err:
-    if (rfds) {
-        core_free(rfds);
-    }
-    if (efds) {
-        core_free(efds);
-    }
-
     tuya_lan_exit();
     /* Suspension can precede the first select. Account for readers whose
      * registrations are still in the queue before closing the table. */
     while (core_queue_fetch(g_sloop->queue, &queue_data, 0) == OPRT_OK) {
-        if (queue_data.read) {
-            __ty_add_sock_reader(queue_data);
-        } else {
-            __ty_del_sock_reader(queue_data.sock);
-        }
+        apply_reader_update(&queue_data);
     }
     __ty_sock_loop_deinit();
 
@@ -327,7 +325,7 @@ OPERATE_RET tuya_sock_loop_init_lan(void)
     OPERATE_RET op_ret = OPRT_OK;
     uint8_t idx = 0;
     if (g_sloop) {
-        return OPRT_OK;
+        return tuya_get_sock_loop_terminate() ? OPRT_OK : OPRT_RESOURCE_NOT_READY;
     }
 
     g_sloop = core_malloc(sizeof(LAN_SLOOP_S));
@@ -337,7 +335,7 @@ OPERATE_RET tuya_sock_loop_init_lan(void)
     memset(g_sloop, 0, sizeof(LAN_SLOOP_S));
     __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
 
-    op_ret = core_queue_create_init(&g_sloop->queue, sizeof(sloop_sock_t), LAN_QUEUE_NUM);
+    op_ret = core_queue_create_init(&g_sloop->queue, sizeof(reader_update_t), LAN_QUEUE_NUM);
     if (OPRT_OK != op_ret) {
         PR_ERR("init queue err");
         goto Err;
@@ -347,11 +345,18 @@ OPERATE_RET tuya_sock_loop_init_lan(void)
     g_sloop->readers = core_malloc(readers_len);
     if (NULL == g_sloop->readers) {
         PR_ERR("core_malloc err");
+        op_ret = OPRT_MALLOC_FAILED;
         goto Err;
     }
     memset(g_sloop->readers, 0, readers_len);
     for (idx = 0; idx < __ty_sock_get_reader_num(); idx++) {
         g_sloop->readers[idx].sock = -1;
+    }
+    /* Report allocation failures to the caller before starting the worker. */
+    g_sloop->fd_sets = core_malloc(2 * sizeof(TUYA_FD_SET_T));
+    if (!g_sloop->fd_sets) {
+        op_ret = OPRT_MALLOC_FAILED;
+        goto Err;
     }
     THREAD_CFG_T thread_cfg = {.priority = THREAD_PRIO_2, .stackDepth = STACK_SIZE_LAN, .thrdname = "lan_sock_loop"};
 
@@ -384,14 +389,14 @@ Err:
  */
 OPERATE_RET tuya_reg_lan_sock(sloop_sock_t sock_info)
 {
-    OPERATE_RET op_ret = OPRT_OK;
-    op_ret = core_queue_post(g_sloop->queue, &sock_info, 0);
-    if (OPRT_OK != op_ret) {
-        PR_ERR("queue post err");
-        return op_ret;
-    }
-    PR_DEBUG("reg post queue %d", sock_info.sock);
-    return OPRT_OK;
+    reader_update_t update = {.reader = sock_info};
+    return core_queue_post(g_sloop->queue, &update, 0);
+}
+
+OPERATE_RET tuya_reg_lan_servers(sloop_sock_t tcp, sloop_sock_t udp)
+{
+    reader_update_t update = {.reader = tcp, .second = udp};
+    return core_queue_post(g_sloop->queue, &update, 0);
 }
 
 /**
@@ -407,16 +412,8 @@ OPERATE_RET tuya_reg_lan_sock(sloop_sock_t sock_info)
  */
 OPERATE_RET tuya_unreg_lan_sock(int sock)
 {
-    OPERATE_RET op_ret = OPRT_OK;
-    sloop_sock_t sock_info = {0};
-    sock_info.sock = sock;
-    op_ret = core_queue_post(g_sloop->queue, &sock_info, 0);
-    if (OPRT_OK != op_ret) {
-        PR_ERR("queue post err");
-        return op_ret;
-    }
-    PR_DEBUG("unreg post queue %d", sock);
-    return OPRT_OK;
+    reader_update_t update = {.reader.sock = sock};
+    return core_queue_post(g_sloop->queue, &update, 0);
 }
 
 /**

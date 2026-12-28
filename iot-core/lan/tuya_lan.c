@@ -384,39 +384,6 @@ static void lan_app_key_make(void)
     memcpy(app_key3, app_key_encode, APP_KEY_LEN);
 }
 
-static int lan_tcp_setup_serv_socket(int port)
-{
-    int fd = 0;
-    // NW_IP_S ip;
-    TUYA_IP_ADDR_T ip_addr = TY_IPADDR_ANY;
-    int ret = OPRT_OK;
-
-    /* create listening TCP socket */
-    fd = core_net_socket_create(PROTOCOL_TCP);
-    if (fd < 0) {
-        PR_ERR("Socket create fail:%d, Port:%d", core_net_get_errno(), port);
-        ret = fd;
-        goto __exit;
-    }
-    ret = core_net_set_reuse(fd);
-    ret |= core_net_bind(fd, ip_addr, port);
-    ret |= core_net_listen(fd, 5);
-    if (OPRT_OK != ret) {
-        ret = OPRT_SOCK_ERR;
-        goto __exit;
-    }
-
-    return fd;
-
-__exit:
-    PR_DEBUG("setup lan tcp failed %d!", ret);
-    if (fd > 0) {
-        core_net_close(fd);
-    }
-
-    return ret;
-}
-
 static int lan_get_valid_socket_num(lan_mgr_t *lan)
 {
     if (NULL == lan) {
@@ -537,35 +504,6 @@ static int lan_send(lan_session_t *session, uint32_t fr_num, uint32_t fr_type, u
     }
     core_mutex_unlock(s_lan_mgr->mutex);
     return op_ret;
-}
-
-static int lan_setup_udp_serv_socket(int port)
-{
-    int ret = OPRT_OK;
-
-    int fd = 0;
-
-    fd = core_net_socket_create(PROTOCOL_UDP);
-    if (fd < 0) {
-        PR_ERR("Socket create fail:%d, Port:%d", core_net_get_errno(), port);
-        ret = fd;
-        goto __exit;
-    }
-    ret = core_net_set_reuse(fd);
-    ret |= core_net_bind(fd, TY_IPADDR_ANY, port);
-    if (OPRT_OK != ret) {
-        ret = OPRT_SOCK_ERR;
-        goto __exit;
-    }
-
-    return fd;
-
-__exit:
-    if (fd > 0) {
-        core_net_close(fd);
-    }
-
-    return ret;
 }
 
 static void lan_make_udp_packets(uint8_t **out, int *p_olen)
@@ -1293,34 +1231,6 @@ static void lan_udp_serv_sock_err(int fd)
     }
 }
 
-static int lan_udp_create_serv_socket(void)
-{
-    if (s_lan_mgr->udp_serv_fd != -1) {
-        return s_lan_mgr->udp_serv_fd;
-    }
-
-    s_lan_mgr->udp_serv_fd = lan_setup_udp_serv_socket(SERV_PORT_APP_UDP_BCAST);
-    if (s_lan_mgr->udp_serv_fd < 0) {
-        PR_ERR("create udp serv fd err,%d", s_lan_mgr->udp_serv_fd);
-        return -1;
-    }
-
-    sloop_sock_t udp_sock_info = {.sock = s_lan_mgr->udp_serv_fd,
-                                  .pre_select = NULL,
-                                  .read = lan_udp_serv_sock_read,
-                                  .err = lan_udp_serv_sock_err,
-                                  .quit = NULL};
-
-    if (OPRT_OK != tuya_reg_lan_sock(udp_sock_info)) {
-        PR_ERR("register lan sock err");
-        core_net_close(s_lan_mgr->udp_serv_fd);
-        s_lan_mgr->udp_serv_fd = -1;
-        return -2;
-    }
-
-    return s_lan_mgr->udp_serv_fd;
-}
-
 static void lan_tcp_serv_sock_pre_select(void)
 {
     if (s_lan_mgr->serv_fd_switch) {
@@ -1332,29 +1242,37 @@ static void lan_tcp_serv_sock_pre_select(void)
     lan_session_time_check(core_time_get_posix());
 }
 
-static int lan_tcp_create_serv_socket(lan_mgr_t *lan)
+static int lan_open_listener(TUYA_PROTOCOL_TYPE_E protocol, uint16_t port)
 {
-    lan->tcp_serv_fd = lan_tcp_setup_serv_socket(SERV_PORT_TCP);
-    if (lan->tcp_serv_fd < 0) {
-        PR_ERR("create server socket err %d", lan->tcp_serv_fd);
-        lan->tcp_serv_fd = -1;
-        return -1;
+    int fd = core_net_socket_create(protocol);
+    if (fd < 0) {
+        PR_ERR("LAN socket creation failed on port %u: %d", port, core_net_get_errno());
+        return OPRT_SOCK_ERR;
     }
-
-    sloop_sock_t tcp_sock_info = {.sock = lan->tcp_serv_fd,
-                                  .pre_select = lan_tcp_serv_sock_pre_select,
-                                  .read = lan_tcp_serv_sock_read,
-                                  .err = lan_tcp_serv_sock_err,
-                                  .quit = lan_tcp_serv_sock_quit};
-
-    if (OPRT_OK != tuya_reg_lan_sock(tcp_sock_info)) {
-        core_net_close(lan->tcp_serv_fd);
-        lan->tcp_serv_fd = -1;
-        PR_ERR("register lan sock err");
-        return -2;
+    if (core_net_set_reuse(fd) != OPRT_OK || core_net_bind(fd, TY_IPADDR_ANY, port) != OPRT_OK ||
+        (protocol == PROTOCOL_TCP && core_net_listen(fd, 5) != OPRT_OK)) {
+        PR_ERR("LAN socket setup failed on port %u: %d", port, core_net_get_errno());
+        core_net_close(fd);
+        return OPRT_SOCK_ERR;
     }
+    return fd;
+}
 
-    return lan->tcp_serv_fd;
+static void lan_mgr_free(lan_mgr_t *lan)
+{
+    if (lan->session) {
+        core_free(lan->session);
+    }
+    if (lan->udp_client_fd >= 0) {
+        core_net_close(lan->udp_client_fd);
+    }
+    if (lan->tcp_mutex) {
+        core_mutex_release(lan->tcp_mutex);
+    }
+    if (lan->mutex) {
+        core_mutex_release(lan->mutex);
+    }
+    core_free(lan);
 }
 
 /**
@@ -1365,69 +1283,87 @@ static int lan_tcp_create_serv_socket(lan_mgr_t *lan)
  */
 int tuya_lan_init(tuya_iot_client_t *iot_client)
 {
-    if (iot_client == NULL) {
+    if (!iot_client) {
         return OPRT_INVALID_PARM;
     }
-
     if (s_lan_mgr) {
         return OPRT_OK;
     }
 
     lan_app_key_make();
-
-    s_lan_mgr = core_malloc(sizeof(lan_mgr_t) + s_lan_cfg.bufsize);
-    if (NULL == s_lan_mgr) {
-        PR_ERR("core_malloc fail");
+    size_t size = sizeof(lan_mgr_t) + s_lan_cfg.bufsize;
+    lan_mgr_t *lan = core_malloc(size);
+    if (!lan) {
         return OPRT_MALLOC_FAILED;
     }
-    memset(s_lan_mgr, 0, sizeof(lan_mgr_t) + s_lan_cfg.bufsize);
-    s_lan_mgr->tcp_serv_fd = -1;
-    s_lan_mgr->udp_client_fd = -1;
-    s_lan_mgr->udp_serv_fd = -1;
-    s_lan_mgr->cfg = &s_lan_cfg;
-    // INIT_LIST_HEAD(&s_lan_mgr->lan_ext_proto);
+    memset(lan, 0, size);
+    lan->tcp_serv_fd = -1;
+    lan->udp_client_fd = -1;
+    lan->udp_serv_fd = -1;
+    lan->cfg = &s_lan_cfg;
+    lan->iot_client = iot_client;
 
-    int op_ret;
-    op_ret = tuya_sock_loop_init_lan();
-    if (OPRT_OK != op_ret) {
-        goto __exit;
+    int ret = core_mutex_create_init(&lan->mutex);
+    if (ret != OPRT_OK) {
+        goto fail;
     }
-    op_ret = core_mutex_create_init(&s_lan_mgr->mutex);
-    if (OPRT_OK != op_ret) {
-        goto __exit;
-    }
-    op_ret = core_mutex_create_init(&s_lan_mgr->tcp_mutex);
-    if (OPRT_OK != op_ret) {
-        goto __exit;
+    ret = core_mutex_create_init(&lan->tcp_mutex);
+    if (ret != OPRT_OK) {
+        goto fail;
     }
 
-    uint32_t client_len = sizeof(lan_session_t) * s_lan_mgr->cfg->client_num;
-    s_lan_mgr->session = core_malloc(client_len);
-    if (NULL == s_lan_mgr->session) {
-        goto __exit;
+    size_t session_size = lan->cfg->client_num * sizeof(lan_session_t);
+    lan->session = core_malloc(session_size);
+    if (!lan->session) {
+        ret = OPRT_MALLOC_FAILED;
+        goto fail;
     }
-    memset(s_lan_mgr->session, 0, client_len);
-    s_lan_mgr->iot_client = iot_client;
+    memset(lan->session, 0, session_size);
 
-    if (lan_tcp_create_serv_socket(s_lan_mgr) < 0) {
-        PR_ERR("init tcp serv fd err");
-        goto __exit;
+    lan->tcp_serv_fd = lan_open_listener(PROTOCOL_TCP, SERV_PORT_TCP);
+    if (lan->tcp_serv_fd < 0) {
+        ret = lan->tcp_serv_fd;
+        goto fail;
+    }
+    lan->udp_serv_fd = lan_open_listener(PROTOCOL_UDP, SERV_PORT_APP_UDP_BCAST);
+    if (lan->udp_serv_fd < 0) {
+        ret = lan->udp_serv_fd;
+        goto fail;
     }
 
-    if (lan_udp_create_serv_socket() < 0) {
-        PR_ERR("init udp serv fd err");
-        goto __exit;
+    ret = tuya_sock_loop_init_lan();
+    if (ret != OPRT_OK) {
+        goto fail;
     }
 
-    PR_DEBUG("lan init success");
-    return OPRT_OK;
+    /* The worker may run immediately after the post. Only transfer ownership
+     * of the listeners once both are ready and the manager is complete. */
+    sloop_sock_t tcp = {.sock = lan->tcp_serv_fd,
+                        .pre_select = lan_tcp_serv_sock_pre_select,
+                        .read = lan_tcp_serv_sock_read,
+                        .err = lan_tcp_serv_sock_err,
+                        .quit = lan_tcp_serv_sock_quit};
+    sloop_sock_t udp = {.sock = lan->udp_serv_fd, .read = lan_udp_serv_sock_read, .err = lan_udp_serv_sock_err};
+    s_lan_mgr = lan;
+    ret = tuya_reg_lan_servers(tcp, udp);
+    if (ret == OPRT_OK) {
+        return OPRT_OK;
+    }
+    s_lan_mgr = NULL;
+    if (!tuya_sock_loop_shared()) {
+        tuya_sock_loop_disable();
+    }
 
-__exit:
-    PR_DEBUG("init error");
-
-    tuya_lan_exit();
-
-    return op_ret;
+fail:
+    PR_ERR("LAN initialization failed: %d", ret);
+    if (lan->udp_serv_fd >= 0) {
+        core_net_close(lan->udp_serv_fd);
+    }
+    if (lan->tcp_serv_fd >= 0) {
+        core_net_close(lan->tcp_serv_fd);
+    }
+    lan_mgr_free(lan);
+    return ret;
 }
 
 /**
@@ -1442,17 +1378,7 @@ int tuya_lan_exit(void)
         return OPRT_OK;
     }
     lan_session_close_all();
-    if (s_lan_mgr->session) {
-        core_free(s_lan_mgr->session);
-        s_lan_mgr->session = NULL;
-    }
-    if (s_lan_mgr->udp_client_fd >= 0) {
-        core_net_close(s_lan_mgr->udp_client_fd);
-        s_lan_mgr->udp_client_fd = -1;
-    }
-    core_mutex_release(s_lan_mgr->mutex);
-    core_mutex_release(s_lan_mgr->tcp_mutex);
-    core_free(s_lan_mgr);
+    lan_mgr_free(s_lan_mgr);
     s_lan_mgr = NULL;
 
     PR_DEBUG("lan exit");
@@ -1462,6 +1388,9 @@ int tuya_lan_exit(void)
 
 int tuya_lan_suspend(void)
 {
+    if (!tuya_sock_loop_is_inited()) {
+        return OPRT_OK;
+    }
     /* The worker calls tuya_lan_exit on its own thread, including when
      * initialization left an empty loop. Keep yield responsive while it exits. */
     tuya_sock_loop_disable();

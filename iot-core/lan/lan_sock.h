@@ -130,6 +130,8 @@ OPERATE_RET tuya_sock_loop_init(void);
 /* Only an exclusively IoT-owned loop may be suspended. */
 OPERATE_RET tuya_sock_loop_init_lan(void);
 BOOL_T tuya_sock_loop_shared(void);
+/* Both listeners transfer to the loop in a single queue operation. */
+OPERATE_RET tuya_reg_lan_servers(sloop_sock_t tcp, sloop_sock_t udp);
 #endif
 
 #ifdef __cplusplus
