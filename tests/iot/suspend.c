@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "tuya_iot.h"
+#ifdef ENABLE_BLUETOOTH
+#include "ble_mgr.h"
+#endif
 #include "tuya_cert_manager.h"
 #include "tuya_iot_dp.h"
 #include "tuya_mqtt_dispatch.h"
@@ -18,7 +21,7 @@
 
 static tuya_iot_client_t client;
 static bool online, shared, upgrading, lan_running, pause_on_connect;
-static bool stop_on_disconnect;
+static int (*on_disconnect)(tuya_iot_client_t *);
 static int connections, disconnections, loops, suspended, resumed, inits, canceled;
 static sem_t parked;
 static bool observe_wait, fail_disconnect, meta_running;
@@ -109,9 +112,9 @@ static void on_event(tuya_iot_client_t *c, tuya_event_msg_t *e)
         break;
     case TUYA_EVENT_MQTT_DISCONNECT:
         disconnections++;
-        if (stop_on_disconnect) {
-            stop_on_disconnect = false;
-            assert(!tuya_iot_stop(c));
+        if (on_disconnect) {
+            assert(!on_disconnect(c));
+            on_disconnect = NULL;
         }
         break;
     case TUYA_EVENT_IOT_SUSPENDED:
@@ -132,6 +135,7 @@ static void on_event(tuya_iot_client_t *c, tuya_event_msg_t *e)
     }
 }
 
+int __wrap_core_kv_del(const char *k) { return OPRT_OK; }
 int __wrap_core_kv_get(const char *k, uint8_t **v, size_t *n) { return OPRT_NOT_FOUND; }
 int __wrap_core_kv_set(const char *k, const uint8_t *v, size_t n) { return OPRT_OK; }
 int __wrap_tuya_endpoint_init(void) { return OPRT_OK; }
@@ -161,6 +165,7 @@ static struct {
     CORE_TIMER_CB cb;
     void *arg;
     bool running;
+    unsigned starts;
 } timers[8];
 static int created;
 int __wrap_core_sw_timer_create(CORE_TIMER_CB cb, void *arg, TIMER_ID *out)
@@ -175,6 +180,7 @@ int __wrap_core_sw_timer_start(TIMER_ID t, TIME_MS ms, TIMER_TYPE type)
 {
     if (t == fail_timer)
         return OPRT_TIMEOUT;
+    ((typeof(timers[0]) *)t)->starts++;
     ((typeof(timers[0]) *)t)->running = true;
     return OPRT_OK;
 }
@@ -393,10 +399,10 @@ static void test_state_transitions(void)
     assert(loops == 1 && !disconnections && suspended == 1);
 
     /* A synchronous disconnect callback can cancel the current suspension. */
-    stop_on_disconnect = true;
+    on_disconnect = tuya_iot_stop;
     assert(!tuya_iot_suspend(&client));
     step();
-    assert(!stop_on_disconnect && suspended == 1 && suspend_events == 1);
+    assert(!on_disconnect && suspended == 1 && suspend_events == 1);
     assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
     step();
     assert(!client.mqctx.is_inited && !tuya_iot_start(&client));
@@ -405,6 +411,70 @@ static void test_state_transitions(void)
     assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
     assert(tuya_iot_resume(&client) == OPRT_RESOURCE_NOT_READY);
     assert(!iot_suspending() && suspended == 1);
+}
+
+static void test_interrupt(const char *scenario)
+{
+    connect_again();
+    step();
+    assert(timers[0].running);
+    if (!strcmp(scenario, "reject")) {
+        assert(!tuya_iot_suspend(&client));
+        /* A one-shot timer is inactive by the time its callback runs. */
+        timers[0].running = false;
+        timers[0].cb(client.check_upgrade_timer, timers[0].arg);
+        shared = true;
+        assert(tuya_iot_yield(&client) == OPRT_RESOURCE_NOT_READY);
+        shared = false;
+        assert(tuya_iot_is_connected() && !suspended && timers[0].running);
+        /* Rejection must preserve an existing timer's original deadline. */
+        unsigned starts = timers[0].starts;
+        assert(!tuya_iot_suspend(&client));
+        shared = true;
+        assert(tuya_iot_yield(&client) == OPRT_RESOURCE_NOT_READY);
+        shared = false;
+        assert(timers[0].running && timers[0].starts == starts);
+        return;
+    }
+
+#ifdef ENABLE_BLUETOOTH
+    tuya_ble_cfg_t cfg = {.client = &client};
+    assert(!tuya_ble_init(&cfg));
+    /* The manager creates the pairing timer followed by the monitor. */
+    assert(created == 3 && timers[2].running);
+#endif
+    bool reset = !strcmp(scenario, "reset");
+    on_disconnect = reset ? tuya_iot_reset : tuya_iot_stop;
+    assert(!tuya_iot_suspend(&client));
+    step(); /* MQTT disconnect calls stop/reset before the internal event */
+    assert(!on_disconnect && !suspend_events && !suspended);
+    step(); /* complete stop/reset */
+    assert(!client.mqctx.is_inited && !timers[0].running);
+    /* A callback already dispatched before stop must not restart the check. */
+    timers[0].cb(client.check_upgrade_timer, timers[0].arg);
+    assert(!timers[0].running);
+#ifdef ENABLE_BLUETOOTH
+    assert(!timers[2].running);
+    fail_timer = (TIMER_ID)&timers[2];
+    assert((reset ? tuya_iot_yield(&client) : tuya_iot_start(&client)) == OPRT_TIMEOUT);
+    assert(!timers[2].running && !resume_events && !resumed);
+    fail_timer = NULL;
+#endif
+    if (reset) {
+        assert(!client.is_activated);
+        step(); /* restart for provisioning */
+    } else {
+        assert(client.is_activated && !tuya_iot_start(&client));
+    }
+#ifdef ENABLE_BLUETOOTH
+    assert(timers[2].running && timers[2].starts == 2);
+#endif
+    assert(!timers[0].running && !resume_events && !resumed);
+    if (!reset) {
+        for (int i = 0; i < 10 && !tuya_iot_is_connected(); i++)
+            step();
+        assert(connections == 2 && timers[0].running);
+    }
 }
 
 static void test_lan_resume(void)
@@ -641,7 +711,7 @@ int main(int argc, char **argv)
     assert(!sem_init(&parked, 0, 0));
     assert(tuya_iot_suspend(NULL) == OPRT_INVALID_PARM);
     assert(tuya_iot_resume(NULL) == OPRT_INVALID_PARM);
-    tuya_iot_config_t cfg = {.uuid = "fixture",
+    tuya_iot_config_t cfg = {.uuid = "fixture-00000001",
                              .authkey = "fixture",
                              .productkey = "sample",
                              .software_ver = "1.0",
@@ -664,7 +734,9 @@ int main(int argc, char **argv)
     } else {
         assert(!core_event_subscribe(EVENT_IOT_SUSPEND, "test", on_suspend, SUBSCRIBE_TYPE_NORMAL));
         assert(!core_event_subscribe(EVENT_IOT_RESUME, "test", on_resume, SUBSCRIBE_TYPE_NORMAL));
-        if (lan_resume)
+        if (argc == 2 && (!strcmp(argv[1], "stop") || !strcmp(argv[1], "reset") || !strcmp(argv[1], "reject")))
+            test_interrupt(argv[1]);
+        else if (lan_resume)
             test_lan_resume();
         else if (argc == 2 && !strcmp(argv[1], "transitions"))
             test_state_transitions();

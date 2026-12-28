@@ -41,7 +41,7 @@
 
 ## Linux 离线测试
 
-在仓库根目录执行以下命令。测试使用模拟传输和定时器，无需设备或云端连接。
+在仓库根目录执行以下命令。测试使用模拟传输和定时器，无需设备或云端连接。加上 `-DCONFIG_ENABLE_BLUETOOTH=ON` 后，测试会使用实际的 BLE 管理器和模拟蓝牙适配器，检查挂起中断后监控定时器能否恢复。
 
 ```sh
 cmake -S tests/iot -B /tmp/tuya-iot-test -DCONFIG_ENABLE_DEVICE_TIMER=ON

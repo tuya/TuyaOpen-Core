@@ -4,14 +4,22 @@ set(CMAKE_C_STANDARD 99)
 get_filename_component(TUYAOPEN_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(TUYAOPEN_PORT_DIR "${TUYAOPEN_CORE_DIR}/port/linux")
 include(${TUYAOPEN_CORE_DIR}/tuyaopen-core.cmake)
-add_subdirectory(${TUYAOPEN_PORT_DIR} ${CMAKE_BINARY_DIR}/tuyaopen-port)
+# Keep the Core BLE manager in BLE builds, but run without a BlueZ adapter.
+function(add_test_port)
+    set(CONFIG_ENABLE_BLUETOOTH OFF)
+    add_subdirectory(${TUYAOPEN_PORT_DIR} ${CMAKE_BINARY_DIR}/tuyaopen-port)
+endfunction()
+add_test_port()
+if(CONFIG_ENABLE_BLUETOOTH)
+    target_sources(tuyaopen-port PRIVATE ble_stub.c)
+endif()
 
 enable_testing()
 add_executable(iot_suspend suspend.c)
 target_compile_options(iot_suspend PRIVATE -UNDEBUG -Wall)
 target_link_libraries(iot_suspend PRIVATE -Wl,--start-group ${TUYAOPEN_CORE_LIBS}
     $<TARGET_FILE:tuyaopen-port> -Wl,--end-group tuyaopen-port tuyaopen-headers pthread)
-foreach(fn IN ITEMS core_kv_get core_kv_set tuya_endpoint_init tuya_endpoint_cert_get
+foreach(fn IN ITEMS core_kv_get core_kv_set core_kv_del tuya_endpoint_init tuya_endpoint_cert_get
         tuya_endpoint_domain_get tuya_endpoint_get tuya_cert_manager_init tuya_tls_init tuya_lan_enable
         tuya_sock_loop_shared tuya_sock_loop_is_inited tuya_sock_loop_disable
         mqtt_client_init mqtt_client_deinit mqtt_client_new mqtt_client_free
@@ -26,6 +34,10 @@ foreach(fn IN ITEMS core_kv_get core_kv_set tuya_endpoint_init tuya_endpoint_cer
 endforeach()
 add_test(NAME iot_suspend COMMAND iot_suspend)
 add_test(NAME iot_transitions COMMAND iot_suspend transitions)
+foreach(scenario IN ITEMS stop reset reject)
+    add_test(NAME iot_interrupt_${scenario} COMMAND iot_suspend ${scenario})
+    set_tests_properties(iot_interrupt_${scenario} PROPERTIES TIMEOUT 15)
+endforeach()
 add_test(NAME iot_subscription_rollback COMMAND iot_suspend subscription-rollback)
 add_test(NAME iot_event_errors COMMAND iot_suspend event-errors)
 add_test(NAME iot_cert_events COMMAND iot_suspend cert-events)

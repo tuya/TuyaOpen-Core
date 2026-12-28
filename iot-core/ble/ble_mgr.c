@@ -494,6 +494,9 @@ int iot_ble_pause(bool pause)
         return OPRT_OK;
     }
     if (!pause) {
+        if (core_sw_timer_is_running(ble->monitor_timer)) {
+            return OPRT_OK;
+        }
         ble->iot_conn_stat = true; /* re-evaluate advertising while offline */
         return core_sw_timer_start(ble->monitor_timer, 3000, CORE_TIMER_CYCLE);
     }

@@ -149,9 +149,6 @@ static void wake_yield(void)
 
 static int pause_services(tuya_iot_client_t *client, bool pause)
 {
-    if (!pause && s_service_state == SERVICES_RUNNING) {
-        return OPRT_OK;
-    }
     if (pause) {
         s_service_state = SERVICES_PAUSING;
         /* MQTT connected will rearm the upgrade check on the new link. */
@@ -161,15 +158,19 @@ static int pause_services(tuya_iot_client_t *client, bool pause)
                 return ret;
             }
         }
-    }
+    } else {
 #if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
-    if (!pause) {
+        /* BLE pauses before MQTT disconnect. A stop/reset callback there
+         * can cancel suspension before any service receives the event. */
         int ret = iot_ble_pause(false);
         if (ret != OPRT_OK) {
             return ret;
         }
-    }
 #endif
+        if (s_service_state == SERVICES_RUNNING) {
+            return OPRT_OK;
+        }
+    }
     int ret = core_event_publish(pause ? EVENT_IOT_SUSPEND : EVENT_IOT_RESUME, client);
     if (ret == OPRT_OK) {
         s_service_state = pause ? SERVICES_PAUSED : SERVICES_RUNNING;
@@ -644,6 +645,16 @@ static void try_start_lan(void)
 #endif
 }
 
+static void start_upgrade_check_timer(tuya_iot_client_t *client)
+{
+    if (!core_sw_timer_is_running(client->check_upgrade_timer)) {
+        int ret = core_sw_timer_start(client->check_upgrade_timer, 1000, CORE_TIMER_ONCE);
+        if (ret != OPRT_OK) {
+            PR_ERR("Failed to schedule upgrade check: %d", ret);
+        }
+    }
+}
+
 static void mqtt_client_connected_on(void *context, void *user_data)
 {
     tuya_iot_client_t *client = (tuya_iot_client_t *)user_data;
@@ -652,10 +663,7 @@ static void mqtt_client_connected_on(void *context, void *user_data)
     matop_serice_init(&client->matop,
                       &(const matop_config_t){.mqctx = &client->mqctx, .devid = client->activate.devid});
 
-    /* Auto check upgrade timer start */
-    if (core_sw_timer_is_running(client->check_upgrade_timer) == false) {
-        core_sw_timer_start(client->check_upgrade_timer, 1000 * 1, CORE_TIMER_ONCE);
-    }
+    start_upgrade_check_timer(client);
 
     /* Retry a failed start when the cloud connection comes up. */
     try_start_lan();
@@ -710,9 +718,8 @@ static void check_auto_upgrade_timeout_on(TIMER_ID timer, void *user_data)
     }
     if (tuya_mqtt_connected(&client->mqctx)) {
         matop_service_auto_upgrade_info_get(&client->matop, matop_upgrade_info_on, client);
+        core_sw_timer_start(timer, AUTO_UPGRADE_CHECK_INTERVAL, CORE_TIMER_ONCE);
     }
-
-    core_sw_timer_start(timer, AUTO_UPGRADE_CHECK_INTERVAL, CORE_TIMER_ONCE);
     iot_work_end();
 }
 
@@ -1063,6 +1070,16 @@ int tuya_iot_resume(tuya_iot_client_t *client)
     return run_state(client) == STATE_RESUMING ? OPRT_OK : OPRT_RESOURCE_NOT_READY;
 }
 
+static int rollback_suspend(tuya_iot_client_t *client, int reason)
+{
+    /* A one-shot check may have expired while new work was blocked.
+     * With MQTT still online there is no reconnect to rearm it. */
+    if (advance_state(client, STATE_SUSPENDING, client->nextstate) && tuya_mqtt_connected(&client->mqctx)) {
+        start_upgrade_check_timer(client);
+    }
+    return reason;
+}
+
 static int run_state_suspending(tuya_iot_client_t *client)
 {
     if (__atomic_load_n(&s_jobs, __ATOMIC_SEQ_CST) != 0) {
@@ -1072,22 +1089,19 @@ static int run_state_suspending(tuya_iot_client_t *client)
     /* An external user may have claimed the LAN loop between the
      * initial check and closing admission to new jobs. */
     if (tuya_sock_loop_shared()) {
-        advance_state(client, STATE_SUSPENDING, client->nextstate);
-        return OPRT_RESOURCE_NOT_READY;
+        return rollback_suspend(client, OPRT_RESOURCE_NOT_READY);
     }
     if (!s_wake) {
         int ret = core_semaphore_create_init(&s_wake, 0, 1);
         if (ret != OPRT_OK) {
-            advance_state(client, STATE_SUSPENDING, client->nextstate);
-            return ret;
+            return rollback_suspend(client, ret);
         }
     }
     if (s_service_state == SERVICES_RUNNING) {
 #if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
         int ret = iot_ble_pause(true);
         if (ret != OPRT_OK) {
-            advance_state(client, STATE_SUSPENDING, client->nextstate);
-            return ret;
+            return rollback_suspend(client, ret);
         }
 #endif
         if (__atomic_load_n(&client->mqctx.is_inited, __ATOMIC_ACQUIRE) &&
@@ -1545,11 +1559,19 @@ int tuya_iot_yield(tuya_iot_client_t *client)
         return OPRT_OK;
 
     case STATE_RESET:
+        rt = core_sw_timer_stop(client->check_upgrade_timer);
+        if (rt != OPRT_OK) {
+            return rt;
+        }
         run_state_reset(client);
         client->nextstate = STATE_RESTART;
         break;
 
     case STATE_STOP:
+        rt = core_sw_timer_stop(client->check_upgrade_timer);
+        if (rt != OPRT_OK) {
+            return rt;
+        }
         tuya_mqtt_stop(&client->mqctx);
         tuya_mqtt_destory(&client->mqctx);
         client->nextstate = STATE_IDLE;
