@@ -48,8 +48,21 @@ static tuya_device_meta_t s_meta = {0};
 ***********************function define**********************
 ***********************************************************/
 
+static int meta_suspend(void *data)
+{
+    return s_meta.delayed_work ? core_workq_stop_delayed(s_meta.delayed_work) : OPRT_OK;
+}
+
+static int meta_resume(void *data)
+{
+    return s_meta.delayed_work ? core_workq_start_delayed(s_meta.delayed_work, 5000, LOOP_CYCLE) : OPRT_OK;
+}
+
 static void __device_meta_event_workq(void *data)
 {
+    if (!iot_work_begin()) {
+        return;
+    }
     (void)data;
 
     OPERATE_RET rt = OPRT_OK;
@@ -64,6 +77,7 @@ static void __device_meta_event_workq(void *data)
     rt = tuya_device_meta_report();
     if (OPRT_OK != rt) {
         PR_ERR("report meta failed:%d", rt);
+        iot_work_end();
         return; /* keep retrying on the next cycle */
     }
 
@@ -76,6 +90,7 @@ static void __device_meta_event_workq(void *data)
 __STOP:
     core_workq_cancel_delayed(s_meta.delayed_work);
     s_meta.delayed_work = NULL;
+    iot_work_end();
 }
 
 static int __device_meta_event_cb(void *data)
@@ -114,14 +129,20 @@ OPERATE_RET tuya_device_meta_init(void)
         return rt;
     }
 
-    core_event_subscribe(EVENT_TIME_SYNC, "tuya_device_meta", __device_meta_event_cb,
-        SUBSCRIBE_TYPE_ONETIME);
-
-    return OPRT_OK;
+    rt = iot_power_subscribe("tuya_device_meta", meta_suspend, meta_resume);
+    if (rt == OPRT_OK) {
+        rt = core_event_subscribe(EVENT_TIME_SYNC, "tuya_device_meta", __device_meta_event_cb, SUBSCRIBE_TYPE_ONETIME);
+    }
+    if (rt != OPRT_OK) {
+        tuya_device_meta_deinit();
+    }
+    return rt;
 }
 
 OPERATE_RET tuya_device_meta_deinit(void)
 {
+    iot_power_unsubscribe("tuya_device_meta", meta_suspend, meta_resume);
+    core_event_unsubscribe(EVENT_TIME_SYNC, "tuya_device_meta", __device_meta_event_cb);
     if (s_meta.mutex != NULL) {
         core_mutex_release(s_meta.mutex);
         s_meta.mutex = NULL;
