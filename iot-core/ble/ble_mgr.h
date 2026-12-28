@@ -84,6 +84,11 @@ bool tuya_ble_is_connected(void);
  */
 bool tuya_ble_is_paired(void);
 
+#ifdef TUYA_IOT_INTERNAL
+bool iot_ble_busy(void);
+int iot_ble_pause(bool pause);
+#endif
+
 /**
  * @brief Updates the BLE advertising payload with current capability flags.
  *

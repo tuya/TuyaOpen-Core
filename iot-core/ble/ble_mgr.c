@@ -416,6 +416,12 @@ static void ble_adv_update(tuya_ble_mgr_t *ble)
     if (NULL != ble->adv_mutex) {
         core_mutex_lock(ble->adv_mutex);
     }
+    if (iot_suspending()) {
+        if (ble->adv_mutex) {
+            core_mutex_unlock(ble->adv_mutex);
+        }
+        return;
+    }
     ble_adv_set(ble, &changed);
     if (!ble->is_paired && ble->is_advertising && !changed) {
         if (NULL != ble->adv_mutex) {
@@ -476,6 +482,34 @@ bool tuya_ble_is_paired(void)
     return (NULL != s_ble_mgr && s_ble_mgr->is_paired);
 }
 
+bool iot_ble_busy(void)
+{
+    return s_ble_mgr && (s_ble_mgr->is_paired || core_sw_timer_is_running(s_ble_mgr->pair_timer));
+}
+
+int iot_ble_pause(bool pause)
+{
+    tuya_ble_mgr_t *ble = s_ble_mgr;
+    if (!ble) {
+        return OPRT_OK;
+    }
+    if (!pause) {
+        ble->iot_conn_stat = true; /* re-evaluate advertising while offline */
+        return core_sw_timer_start(ble->monitor_timer, 3000, CORE_TIMER_CYCLE);
+    }
+    if (iot_ble_busy()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    core_mutex_lock(ble->adv_mutex);
+    int rt = ble->is_advertising ? core_ble_advertising_stop() : OPRT_OK;
+    if (rt == OPRT_OK) {
+        ble->is_advertising = false;
+        core_sw_timer_stop(ble->monitor_timer);
+    }
+    core_mutex_unlock(ble->adv_mutex);
+    return rt;
+}
+
 static void ble_pair_timeout_cb(TIMER_ID timer_id, void *arg)
 {
     tuya_ble_mgr_t *ble = (tuya_ble_mgr_t *)arg;
@@ -485,10 +519,18 @@ static void ble_pair_timeout_cb(TIMER_ID timer_id, void *arg)
 }
 
 /* gateway auto check callback*/
+static void ble_monitor(tuya_ble_mgr_t *ble);
+
 static void ble_mointor_timer_cb(TIMER_ID timer_id, void *arg)
 {
-    tuya_ble_mgr_t *ble = (tuya_ble_mgr_t *)arg;
+    if (iot_work_begin()) {
+        ble_monitor(arg);
+        iot_work_end();
+    }
+}
 
+static void ble_monitor(tuya_ble_mgr_t *ble)
+{
     if (NULL == ble) {
         return;
     }
@@ -1083,6 +1125,14 @@ static void core_ble_event_callback(void *data)
     }
 
     CORE_BLE_EVT_PARAMS_T *msg = data;
+    bool admitted = iot_work_begin();
+    if (!admitted && msg->type != CORE_BLE_EVT_DISCONNECT) {
+        if (msg->type == CORE_BLE_EVT_PERIPHERAL_CONNECT && msg->ble_event.connect.result == 0) {
+            core_ble_disconnect(msg->ble_event.connect.peer);
+        }
+        ble_event_msg_free(msg);
+        return;
+    }
 
     PR_TRACE("rev ble event %d", msg->type);
 
@@ -1169,6 +1219,9 @@ static void core_ble_event_callback(void *data)
     if (data) {
         ble_event_msg_free(data);
         data = NULL;
+    }
+    if (admitted) {
+        iot_work_end();
     }
 }
 
