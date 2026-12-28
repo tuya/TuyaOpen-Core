@@ -1448,12 +1448,17 @@ static int tuya_iot_dp_report_json_common(tuya_iot_client_t *client, const char 
     }
 
     /* Report buffer */
+    if (!iot_work_begin()) {
+        core_free(buffer);
+        return OPRT_RESOURCE_NOT_READY;
+    }
     tuya_dev_evt_notify(DEV_EVT_DP_PROCESS, ACTION_BEFORE, NULL);
     ret = tuya_mqtt_protocol_data_publish_common(&client->mqctx, PRO_DATA_PUSH, (const uint8_t *)buffer,
                                                  (uint16_t)printlen, (mqtt_publish_notify_cb_t)cb, user_data,
                                                  timeout_ms, async);
     tuya_dev_evt_notify(DEV_EVT_DP_PROCESS, ACTION_AFTER, NULL);
     core_free(buffer);
+    iot_work_end();
     return ret;
 }
 /**

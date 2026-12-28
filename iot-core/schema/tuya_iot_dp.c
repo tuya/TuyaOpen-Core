@@ -231,7 +231,19 @@ int tuya_iot_dp_parse(tuya_iot_client_t *client, dp_cmd_type_t cmd_tp, cJSON *cm
  * @return The result of the operation. Returns 0 on success, or a negative
  * error code on failure.
  */
+static int dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_t *dps, uint16_t dpscnt, int flags);
+
 int tuya_iot_dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_t *dps, uint16_t dpscnt, int flags)
+{
+    if (!iot_work_begin()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    int ret = dp_obj_report(client, devid, dps, dpscnt, flags);
+    iot_work_end();
+    return ret;
+}
+
+static int dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_t *dps, uint16_t dpscnt, int flags)
 {
     int ret = OPRT_OK;
 
@@ -335,7 +347,7 @@ int tuya_iot_dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_
     if (tuya_iot_is_connected() && NULL != dpout.dpsjson) {
         PR_DEBUG("mqtt channel report");
         ret = tuya_iot_dp_report_json_with_notify(client, dpout.dpsjson, NULL, dp_sync_cb, dpvalid, 5000);
-        need_free_dpvalid = false;
+        need_free_dpvalid = (ret != OPRT_OK);
     }
 
     if (need_free_dpvalid) {
@@ -419,7 +431,19 @@ static void dp_raw_async_cb(int result, void *user_data)
  *         - 0: Success.
  *         - Other values: Error codes.
  */
+static int dp_raw_report(tuya_iot_client_t *client, const char *devid, dp_raw_t *dp, uint32_t timeout);
+
 int tuya_iot_dp_raw_report(tuya_iot_client_t *client, const char *devid, dp_raw_t *dp, uint32_t timeout)
+{
+    if (!iot_work_begin()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    int ret = dp_raw_report(client, devid, dp, timeout);
+    iot_work_end();
+    return ret;
+}
+
+static int dp_raw_report(tuya_iot_client_t *client, const char *devid, dp_raw_t *dp, uint32_t timeout)
 {
     int ret = OPRT_OK;
 
