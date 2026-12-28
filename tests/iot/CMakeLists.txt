@@ -26,3 +26,11 @@ foreach(fn IN ITEMS core_kv_get core_kv_set tuya_endpoint_init tuya_endpoint_cer
 endforeach()
 add_test(NAME iot_suspend COMMAND iot_suspend)
 set_tests_properties(iot_suspend PROPERTIES TIMEOUT 15)
+
+add_executable(lan_suspend lan_suspend.c)
+target_compile_options(lan_suspend PRIVATE -UNDEBUG -Wall)
+target_link_libraries(lan_suspend PRIVATE -Wl,--start-group ${TUYAOPEN_CORE_LIBS}
+    $<TARGET_FILE:tuyaopen-port> -Wl,--end-group tuyaopen-port tuyaopen-headers pthread)
+target_link_options(lan_suspend PRIVATE -Wl,--wrap=core_thread_create_and_start -Wl,--wrap=core_net_close)
+add_test(NAME lan_suspend COMMAND lan_suspend)
+set_tests_properties(lan_suspend PROPERTIES TIMEOUT 10)
