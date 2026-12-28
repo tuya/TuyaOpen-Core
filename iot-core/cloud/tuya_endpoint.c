@@ -86,7 +86,7 @@ static int tuya_region_regist_key_read(char *region, char *regist_key)
         } else {
             PR_ERR("core_kv_get region fail:%d", ret);
         }
-        return OPRT_KVS_RD_FAIL;
+        return ret;
     }
     size_t copy = (len < MAX_LENGTH_REGION) ? len : MAX_LENGTH_REGION;
     memcpy(region, value, copy);
@@ -100,7 +100,7 @@ static int tuya_region_regist_key_read(char *region, char *regist_key)
         } else {
             PR_ERR("core_kv_get regist_key fail:%d", ret);
         }
-        return OPRT_KVS_RD_FAIL;
+        return ret;
     }
     /* regist_key comes from the cloud env field, its length is not locally
      * controlled */
@@ -374,6 +374,8 @@ int tuya_endpoint_init(void)
     int ret;
 
     /* Read storage region & registration key */
+    endpoint_mgr.region[0] = '\0';
+    endpoint_mgr.regist_key[0] = '\0';
     ret = tuya_region_regist_key_read(endpoint_mgr.region, endpoint_mgr.regist_key);
     PR_INFO("endpoint_mgr.region:%s", endpoint_mgr.region);
     PR_INFO("endpoint_mgr.regist_key:%s", endpoint_mgr.regist_key);
@@ -384,7 +386,8 @@ int tuya_endpoint_init(void)
         endpoint_mgr.regist_key[sizeof(endpoint_mgr.regist_key) - 1] = '\0';
     }
 
-    return ret;
+    /* A new device has no cached region or registration key yet. */
+    return ret == OPRT_NOT_FOUND ? OPRT_OK : ret;
 }
 
 /**

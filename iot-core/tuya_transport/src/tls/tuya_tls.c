@@ -393,6 +393,12 @@ static int tuya_tls_ciphersuite_list[] = {
  */
 OPERATE_RET tuya_tls_init(void)
 {
+    /* The TLS runtime outlives a single IoT client. */
+    static bool initialized = false;
+    if (initialized) {
+        return OPRT_OK;
+    }
+
     OPERATE_RET op_ret = OPRT_OK;
 
     mbedtls_threading_set_alt(__tuya_tls_mutex_init, __tuya_tls_mutex_free, __tuya_tls_mutex_lock,
@@ -401,6 +407,7 @@ OPERATE_RET tuya_tls_init(void)
     op_ret = mbedtls_platform_set_calloc_free(core_calloc, core_free);
     if (op_ret != 0) {
         PR_ERR("mbedtls_platform_set_calloc_free Fail. %x", op_ret);
+        mbedtls_threading_free_alt();
         return op_ret;
     }
 
@@ -414,6 +421,7 @@ OPERATE_RET tuya_tls_init(void)
     }
     mbedtls_ctr_drbg_set_prediction_resistance(&ty_ctr_drbg, MBEDTLS_CTR_DRBG_PR_OFF);
 
+    initialized = true;
     PR_NOTICE("tuya_tls_init ok!");
 
     return OPRT_OK;
@@ -421,6 +429,7 @@ OPERATE_RET tuya_tls_init(void)
 exit:
     mbedtls_ctr_drbg_free(&ty_ctr_drbg);
     mbedtls_entropy_free(&ty_entropy);
+    mbedtls_threading_free_alt();
     return op_ret;
 }
 

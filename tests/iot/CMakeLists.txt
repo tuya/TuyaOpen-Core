@@ -28,7 +28,7 @@ foreach(fn IN ITEMS core_kv_get core_kv_set core_kv_del tuya_endpoint_init tuya_
         atop_service_version_update_v41 core_semaphore_wait core_system_sleep
         core_sw_timer_create core_sw_timer_start core_sw_timer_stop
         core_sw_timer_delete core_sw_timer_is_running iot_ota_busy
-        core_workq_init_delayed core_workq_start_delayed core_workq_stop_delayed
+        core_workq_init_delayed core_workq_start_delayed core_workq_stop_delayed core_workq_cancel_delayed
         core_event_subscribe core_event_unsubscribe tuya_mqtt_protocol_data_publish)
     target_link_options(iot_suspend PRIVATE "-Wl,--wrap=${fn}")
 endforeach()

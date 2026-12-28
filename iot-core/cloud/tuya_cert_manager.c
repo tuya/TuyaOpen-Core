@@ -838,11 +838,18 @@ static void __cert_query_tm_cb(TIMER_ID timerID, void *pTimerArg)
 
 void tuya_cert_manager_deinit(void)
 {
+    if (s_tuya_cert_mng.event_cb) {
+        tuya_tls_set_cert_load_cb(NULL);
+    }
+    core_event_unsubscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key);
     core_event_unsubscribe(EVENT_IOT_SUSPEND, "cert_man", cert_refresh_suspend);
     core_event_unsubscribe(EVENT_IOT_RESUME, "cert_man", cert_refresh_resume);
     __atomic_store_n(&s_refresh_pending, false, __ATOMIC_RELEASE);
     if (s_tuya_cert_mng.cert_query) {
         core_sw_timer_delete(s_tuya_cert_mng.cert_query);
+    }
+    if (s_tuya_cert_mng.tm_update_tls_url) {
+        core_workq_cancel_delayed(s_tuya_cert_mng.tm_update_tls_url);
     }
     if (s_tuya_cert_mng.client_cert_info.cert) {
         core_free(s_tuya_cert_mng.client_cert_info.cert);
@@ -861,8 +868,6 @@ void tuya_cert_manager_deinit(void)
         core_free(s_tuya_cert_mng.p_der_arr);
     }
 
-    core_event_unsubscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key);
-
     memset(&s_tuya_cert_mng, 0, sizeof(ca_cert_manager_t));
     PR_DEBUG("cert manager deinit");
     return;
@@ -872,20 +877,10 @@ OPERATE_RET tuya_cert_manager_init(void)
 {
     OPERATE_RET rt = OPRT_OK;
 #if (TUYA_SECURITY_LEVEL >= TUYA_SL_1)
-    rt = core_sw_timer_create(__cert_query_tm_cb, NULL, &s_tuya_cert_mng.cert_query);
-    if (OPRT_OK != rt) {
-        PR_ERR("cert_query timer create err");
-        goto EXIT;
-    } else {
-        core_sw_timer_start(s_tuya_cert_mng.cert_query, CERT_QUERY_INTERVAL, CORE_TIMER_CYCLE);
-    }
+    TUYA_CALL_ERR_GOTO(core_sw_timer_create(__cert_query_tm_cb, NULL, &s_tuya_cert_mng.cert_query), EXIT);
+    TUYA_CALL_ERR_GOTO(core_sw_timer_start(s_tuya_cert_mng.cert_query, CERT_QUERY_INTERVAL, CORE_TIMER_CYCLE), EXIT);
 #endif
 
-    s_tuya_cert_mng.event_cb = __ty_tls_event_cb;
-    /* Cloud layer registers CA certificate loading with the connection layer
-     * (the connection layer does not depend on the cloud layer) */
-    tuya_tls_set_cert_load_cb(tuya_cert_manager_load);
-    core_workq_init_delayed(WORKQ_HIGHTPRI, __update_tls_url_cb, NULL, &s_tuya_cert_mng.tm_update_tls_url);
     tuya_cert_kv_to_ram();
 
 #if (TUYA_SECURITY_LEVEL >= TUYA_SL_2)
@@ -916,7 +911,12 @@ OPERATE_RET tuya_cert_manager_init(void)
 
     TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_SUSPEND, "cert_man", cert_refresh_suspend, SUBSCRIBE_TYPE_NORMAL), EXIT);
     TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_RESUME, "cert_man", cert_refresh_resume, SUBSCRIBE_TYPE_NORMAL), EXIT);
-    core_event_subscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key, SUBSCRIBE_TYPE_NORMAL);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key, SUBSCRIBE_TYPE_NORMAL), EXIT);
+    TUYA_CALL_ERR_GOTO(core_workq_init_delayed(WORKQ_HIGHTPRI, __update_tls_url_cb, NULL,
+                                              &s_tuya_cert_mng.tm_update_tls_url), EXIT);
+
+    s_tuya_cert_mng.event_cb = __ty_tls_event_cb;
+    tuya_tls_set_cert_load_cb(tuya_cert_manager_load);
 
     PR_DEBUG("cert manager init");
 

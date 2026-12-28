@@ -66,6 +66,12 @@ int __wrap_core_workq_init_delayed(WORKQ_SERVICE_E service, WORKQUEUE_CB cb, voi
     *out = (DELAYED_WORK_HANDLE)(service == WORKQ_SYSTEM ? &meta_running : &dp_running);
     return OPRT_OK;
 }
+int __wrap_core_workq_cancel_delayed(DELAYED_WORK_HANDLE h)
+{
+    assert(h == (DELAYED_WORK_HANDLE)&refresh_running);
+    refresh_running = false;
+    return OPRT_OK;
+}
 int __wrap_core_workq_start_delayed(DELAYED_WORK_HANDLE h, TIME_MS interval, LOOP_TYPE type)
 {
     if (h == (DELAYED_WORK_HANDLE)&refresh_running) {

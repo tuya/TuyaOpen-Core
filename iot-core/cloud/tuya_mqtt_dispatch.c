@@ -196,27 +196,33 @@ static int __mqtt_dispatch_init_cb(void *data)
 
 OPERATE_RET tuya_mqtt_dispatch_init(void)
 {
-    OPERATE_RET rt = OPRT_OK;
-
+    OPERATE_RET rt;
+    /* The device timer retains its handlers across client restarts. */
+    bool initialized = sg_mqtt_dispatch_mgr[0].mutex != NULL;
     for (int i = 0; i < DISPATCH_PROTOCOL_CNT; i++) {
         TUYA_MQTT_DISPATCH_MGR_T *mgr = &sg_mqtt_dispatch_mgr[i];
+        if (mgr->mutex) {
+            continue;
+        }
         INIT_SLIST_HEAD(&mgr->head);
         INIT_SLIST_HEAD(&mgr->tail);
         rt = core_mutex_create_init(&mgr->mutex);
         if (rt != OPRT_OK) {
-            PR_ERR("core_mutex_create_init failed:%d", rt);
             tuya_mqtt_dispatch_deinit();
-            return OPRT_COM_ERROR;
+            return rt;
         }
-        PR_DEBUG("tuya_mqtt_dispatch_init success:%d", mgr->protocol_id);
     }
-
-    return core_event_subscribe(EVENT_MQTT_CONNECTED, "tuya_mqtt_dispatch", __mqtt_dispatch_init_cb,
-        SUBSCRIBE_TYPE_ONETIME);
+    rt = core_event_subscribe(EVENT_MQTT_CONNECTED, "tuya_mqtt_dispatch", __mqtt_dispatch_init_cb,
+                              SUBSCRIBE_TYPE_ONETIME);
+    if (rt != OPRT_OK && !initialized) {
+        tuya_mqtt_dispatch_deinit();
+    }
+    return rt;
 }
 
 OPERATE_RET tuya_mqtt_dispatch_deinit(void)
 {
+    core_event_unsubscribe(EVENT_MQTT_CONNECTED, "tuya_mqtt_dispatch", __mqtt_dispatch_init_cb);
     for (int i = 0; i < DISPATCH_PROTOCOL_CNT; i++) {
         TUYA_MQTT_DISPATCH_MGR_T *mgr = &sg_mqtt_dispatch_mgr[i];
 
