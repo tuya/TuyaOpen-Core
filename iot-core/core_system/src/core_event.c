@@ -159,7 +159,7 @@ SUBSCRIBE_NODE_T *_event_node_get_subscribe(EVENT_NODE_T *event, SUBSCRIBE_NODE_
 
 OPERATE_RET _event_node_dispatch(EVENT_NODE_T *event, void *data)
 {
-    OPERATE_RET rt = OPRT_OK;
+    OPERATE_RET first_error = OPRT_OK;
 
     // dispatch in order
     struct tuya_list_head *p = NULL;
@@ -170,7 +170,13 @@ OPERATE_RET _event_node_dispatch(EVENT_NODE_T *event, void *data)
         // find and call cb one by one
         entry = tuya_list_entry(p, SUBSCRIBE_NODE_T, node);
         if (entry->cb) {
-            TUYA_CALL_ERR_LOG(entry->cb(data));
+            OPERATE_RET ret = entry->cb(data);
+            if (ret != OPRT_OK) {
+                PR_ERR("event %s subscriber %s failed: %d", event->name, entry->desc, ret);
+                if (first_error == OPRT_OK) {
+                    first_error = ret;
+                }
+            }
         }
 
         // one-time event should be removed after dispatch
@@ -181,7 +187,7 @@ OPERATE_RET _event_node_dispatch(EVENT_NODE_T *event, void *data)
         }
     }
 
-    return rt;
+    return first_error;
 }
 
 OPERATE_RET _event_node_add_free_subscribe(SUBSCRIBE_NODE_T *subscribe)
@@ -374,7 +380,6 @@ OPERATE_RET core_event_publish(const char *name, void *data)
         return OPRT_BASE_EVENT_INVALID_EVENT_NAME;
     }
 
-    OPERATE_RET rt = OPRT_OK;
     // try to get event, if not exist, create and init.
     EVENT_NODE_T *event = _event_node_get(name);
     if (!event) {
@@ -384,11 +389,7 @@ OPERATE_RET core_event_publish(const char *name, void *data)
 
     // to keep the consistency, dispatch will done in mutex lock
     core_mutex_lock(event->mutex);
-    // try to dispatch event to all subscribe
-    // if one of the subscribe failed, it will continue but will return failed
-    // to record the execute status
-    TUYA_CALL_ERR_LOG(_event_node_dispatch(event, data));
-
+    OPERATE_RET rt = _event_node_dispatch(event, data);
     core_mutex_unlock(event->mutex);
 
     return rt;

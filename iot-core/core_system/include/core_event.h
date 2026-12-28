@@ -127,8 +127,8 @@ OPERATE_RET core_event_init(void);
  *
  * @param[in] name: event name
  * @param[in] data: event data
- * @return OPRT_OK on success. Others on error, please refer to
- * tuya_error_code.h
+ * @return Dispatch runs all subscribers and returns the first callback error,
+ * or OPRT_OK if all succeeded. Setup errors are returned before dispatch.
  */
 OPERATE_RET core_event_publish(const char *name, void *data);
 
