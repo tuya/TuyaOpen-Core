@@ -160,6 +160,7 @@ static void tuya_iot_dp_parse_on_worq(void *args)
 
     cJSON_Delete(msg->data_js);
     core_free(msg);
+    iot_work_end();
 }
 
 /**
@@ -203,7 +204,16 @@ int tuya_iot_dp_parse(tuya_iot_client_t *client, dp_cmd_type_t cmd_tp, cJSON *cm
     msg->data_js = cmd_js;
     msg->user_data = client;
 
-    return core_workq_schedule(WORKQ_HIGHTPRI, tuya_iot_dp_parse_on_worq, msg);
+    int rt = OPRT_RESOURCE_NOT_READY;
+    if (iot_work_begin()) {
+        rt = core_workq_schedule(WORKQ_HIGHTPRI, tuya_iot_dp_parse_on_worq, msg);
+        if (rt == OPRT_OK) {
+            return rt;
+        }
+        iot_work_end();
+    }
+    core_free(msg);
+    return rt;
 }
 
 /**

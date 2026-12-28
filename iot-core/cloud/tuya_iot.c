@@ -497,7 +497,10 @@ static void mqtt_service_dp_receive_on(tuya_protocol_event_t *ev)
         return;
     }
 
-    tuya_iot_dp_parse(client, DP_CMD_MQ, cJSON_DetachItemFromObject(ev->root_json, "data"));
+    data = cJSON_DetachItemFromObject(ev->root_json, "data");
+    if (tuya_iot_dp_parse(client, DP_CMD_MQ, data) != OPRT_OK) {
+        cJSON_Delete(data);
+    }
 }
 
 static void mqtt_service_reset_cmd_on(tuya_protocol_event_t *ev)
