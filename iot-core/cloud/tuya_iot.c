@@ -883,6 +883,11 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
         return ret;
     }
 
+    ret = tuya_iot_dp_init();
+    if (ret != OPRT_OK) {
+        return ret;
+    }
+
     ret = tuya_device_meta_init();
     if (OPRT_OK != ret) {
         return ret;
@@ -1064,6 +1069,7 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
         client->schema = NULL;
     }
 
+    tuya_iot_dp_deinit();
     core_event_unsubscribe(EVENT_LINK_ACTIVATE, "iot", tuya_iot_token_activate_evt);
 
     client->state = STATE_IDLE;

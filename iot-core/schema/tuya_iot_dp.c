@@ -31,8 +31,36 @@
 #endif
 
 static DELAYED_WORK_HANDLE s_tmm_dp_sync = NULL;
+static bool s_sync_pending;
 
-int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s);
+static int dp_sync_arm(uint32_t timeout_s);
+
+static int dp_suspend(void *data)
+{
+    return s_tmm_dp_sync ? core_workq_stop_delayed(s_tmm_dp_sync) : OPRT_OK;
+}
+
+static int dp_resume(void *data)
+{
+    /* Resume callbacks run before new work is admitted. Rearm only the
+     * pending retry, including one scheduled by MQTT disconnect. */
+    return __atomic_load_n(&s_sync_pending, __ATOMIC_ACQUIRE) ? dp_sync_arm(5) : OPRT_OK;
+}
+
+int tuya_iot_dp_init(void)
+{
+    return iot_power_subscribe("tuya_iot_dp", dp_suspend, dp_resume);
+}
+
+void tuya_iot_dp_deinit(void)
+{
+    iot_power_unsubscribe("tuya_iot_dp", dp_suspend, dp_resume);
+    __atomic_store_n(&s_sync_pending, false, __ATOMIC_RELEASE);
+    if (s_tmm_dp_sync) {
+        /* A dispatched timer may still reference the persistent handle. */
+        core_workq_stop_delayed(s_tmm_dp_sync);
+    }
+}
 
 static void dp_sync_cb(int result, void *user_data)
 {
@@ -58,13 +86,13 @@ static void dp_sync_cb(int result, void *user_data)
  *
  * @param data A pointer to the data to be processed.
  */
-void tuya_iot_dp_sync_process(void *data)
+static void dp_sync_process(void *data)
 {
     tuya_iot_client_t *client = (tuya_iot_client_t *)data;
 
     if (!tuya_iot_is_connected()) {
         //! continue;
-        core_workq_start_delayed(s_tmm_dp_sync, 5000, LOOP_ONCE);
+        tuya_iot_dp_sync_start(client, 5);
         return;
     }
 
@@ -74,7 +102,7 @@ void tuya_iot_dp_sync_process(void *data)
     int ret = dp_obj_dump_stat_local_json(client->activate.devid, &dpvalid, &dpsjson, 0);
     if (OPRT_OK != ret) {
         PR_ERR("dp sync stat local failed %d", ret);
-        core_workq_start_delayed(s_tmm_dp_sync, 5000, LOOP_ONCE);
+        tuya_iot_dp_sync_start(client, 5);
         return;
     }
 
@@ -86,8 +114,21 @@ void tuya_iot_dp_sync_process(void *data)
         return;
     }
 
-    tuya_iot_dp_report_json_async(client, dpsjson, NULL, dp_sync_cb, dpvalid, 5000);
+    if (tuya_iot_dp_report_json_async(client, dpsjson, NULL, dp_sync_cb, dpvalid, 5000) != OPRT_OK) {
+        dp_sync_cb(OPRT_COM_ERROR, dpvalid);
+    }
     core_free(dpsjson);
+}
+
+void tuya_iot_dp_sync_process(void *data)
+{
+    if (iot_work_begin()) {
+        /* Ignore a callback queued before the pending retry was cleared. */
+        if (__atomic_exchange_n(&s_sync_pending, false, __ATOMIC_ACQ_REL)) {
+            dp_sync_process(tuya_iot_client_get());
+        }
+        iot_work_end();
+    }
 }
 
 /**
@@ -104,10 +145,16 @@ void tuya_iot_dp_sync_process(void *data)
  */
 int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s)
 {
+    __atomic_store_n(&s_sync_pending, true, __ATOMIC_RELEASE);
+    return iot_suspending() ? OPRT_OK : dp_sync_arm(timeout_s);
+}
+
+static int dp_sync_arm(uint32_t timeout_s)
+{
     int ret = OPRT_OK;
 
     if (NULL == s_tmm_dp_sync) {
-        ret = core_workq_init_delayed(WORKQ_HIGHTPRI, tuya_iot_dp_sync_process, client, &s_tmm_dp_sync);
+        ret = core_workq_init_delayed(WORKQ_HIGHTPRI, tuya_iot_dp_sync_process, NULL, &s_tmm_dp_sync);
         if (OPRT_OK != ret) {
             PR_DEBUG("do sync worqk init failed\r\n");
             return ret;

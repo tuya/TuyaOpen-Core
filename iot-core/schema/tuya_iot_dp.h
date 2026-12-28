@@ -33,6 +33,12 @@ extern "C" {
  */
 int tuya_iot_dp_parse(tuya_iot_client_t *client, dp_cmd_type_t tp, cJSON *cmd_js);
 
+#ifdef TUYA_IOT_INTERNAL
+int tuya_iot_dp_init(void);
+void tuya_iot_dp_deinit(void);
+int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s);
+#endif
+
 /**
  * @brief
  *
