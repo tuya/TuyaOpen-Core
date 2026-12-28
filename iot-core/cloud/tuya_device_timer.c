@@ -106,6 +106,37 @@ typedef struct {
 ***********************************************************/
 static timer_task_ctx_t s_ctx;
 
+/* Preserve task KV and unacknowledged updates across RAM-retaining sleep.
+ * One-shot timers can already be dispatched when suspension starts, so use
+ * the pending operations themselves to decide whether to rearm them. */
+static int device_timer_suspend(void *data)
+{
+    if (s_ctx.timer_check_timer_id) {
+        core_sw_timer_stop(s_ctx.timer_check_timer_id);
+    }
+    if (s_ctx.full_sync_timer_id) {
+        core_sw_timer_stop(s_ctx.full_sync_timer_id);
+    }
+    if (s_ctx.kv_timer_id) {
+        core_sw_timer_stop(s_ctx.kv_timer_id);
+    }
+    return OPRT_OK;
+}
+
+static int device_timer_resume(void *data)
+{
+    if (s_ctx.timer_check_timer_id) {
+        core_sw_timer_start(s_ctx.timer_check_timer_id, TIMER_CHECK_TIMER_MS, CORE_TIMER_CYCLE);
+    }
+    if (s_ctx.full_sync_timer_id && s_ctx.full_sync_in_progress) {
+        core_sw_timer_start(s_ctx.full_sync_timer_id, FULL_SYNC_CHECK_TIMER_MS, CORE_TIMER_ONCE);
+    }
+    if (s_ctx.kv_timer_id && !tuya_slist_empty(&s_ctx.pending_ack_list)) {
+        core_sw_timer_start(s_ctx.kv_timer_id, KV_WRITE_DELAY_MS, CORE_TIMER_ONCE);
+    }
+    return OPRT_OK;
+}
+
 /***********************************************************
 ***********************function define**********************
 ***********************************************************/
@@ -286,7 +317,17 @@ static void __pending_ack_list_flush(const char *error_code)
     core_mutex_unlock(s_ctx.pending_ack_mutex);
 }
 
+static void __kv_timer_cb_run(TIMER_ID timer_id, void *arg);
+
 static void __kv_timer_cb(TIMER_ID timer_id, void *arg)
+{
+    if (iot_work_begin()) {
+        __kv_timer_cb_run(timer_id, arg);
+        iot_work_end();
+    }
+}
+
+static void __kv_timer_cb_run(TIMER_ID timer_id, void *arg)
 {
     (void)timer_id;
     (void)arg;
@@ -553,7 +594,17 @@ static uint8_t __check_timer_item(const tuya_timer_item_t *item, POSIX_TM_S *cur
     return 0;
 }
 
+static void __timer_check_timer_cb_run(TIMER_ID timer_id, void *arg);
+
 static void __timer_check_timer_cb(TIMER_ID timer_id, void *arg)
+{
+    if (iot_work_begin()) {
+        __timer_check_timer_cb_run(timer_id, arg);
+        iot_work_end();
+    }
+}
+
+static void __timer_check_timer_cb_run(TIMER_ID timer_id, void *arg)
 {
     OPERATE_RET rt = OPRT_OK;
 
@@ -1121,6 +1172,13 @@ int tuya_device_timer_init(void)
         return rt;
     }
 
+    rt = iot_power_subscribe("tuya_device_timer", device_timer_suspend, device_timer_resume);
+    if (rt != OPRT_OK) {
+        core_mutex_release(s_ctx.pending_ack_mutex);
+        core_mutex_release(s_ctx.timer_task_list.mutex);
+        return rt;
+    }
+
     tuya_mqtt_dispatch_register(PRO_DEV_DA_RESP, "timer_full_syn", "device timer full sync", __on_timer_full_syn_ack_callback, NULL);
     tuya_mqtt_dispatch_register(PRO_IOT_DA_REQ, "timer_sync", "device timer sync", __on_timer_sync_callback, NULL);
 
@@ -1163,7 +1221,8 @@ void tuya_device_timer_deinit(void)
         return;
     }
 
-    core_event_unsubscribe(EVENT_MQTT_CONNECTED, "tuya_device_timer", __device_timer_task_event_cb);
+    iot_power_unsubscribe("tuya_device_timer", device_timer_suspend, device_timer_resume);
+    core_event_unsubscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb);
 
     if (s_ctx.timer_check_timer_id != NULL) {
         core_sw_timer_stop(s_ctx.timer_check_timer_id);
@@ -1259,7 +1318,17 @@ void tuya_device_timer_dump(void)
     core_mutex_unlock(s_ctx.timer_task_list.mutex);
 }
 
+static void __full_sync_timer_cb_run(TIMER_ID timer_id, void *arg);
+
 static void __full_sync_timer_cb(TIMER_ID timer_id, void *arg)
+{
+    if (iot_work_begin()) {
+        __full_sync_timer_cb_run(timer_id, arg);
+        iot_work_end();
+    }
+}
+
+static void __full_sync_timer_cb_run(TIMER_ID timer_id, void *arg)
 {
     (void)timer_id;
     (void)arg;
