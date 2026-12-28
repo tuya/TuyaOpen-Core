@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+project(iot_suspend_test C)
+set(CMAKE_C_STANDARD 99)
+get_filename_component(TUYAOPEN_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(TUYAOPEN_PORT_DIR "${TUYAOPEN_CORE_DIR}/port/linux")
+include(${TUYAOPEN_CORE_DIR}/tuyaopen-core.cmake)
+add_subdirectory(${TUYAOPEN_PORT_DIR} ${CMAKE_BINARY_DIR}/tuyaopen-port)
+
+enable_testing()
+add_executable(iot_suspend suspend.c)
+target_compile_options(iot_suspend PRIVATE -UNDEBUG -Wall)
+target_link_libraries(iot_suspend PRIVATE -Wl,--start-group ${TUYAOPEN_CORE_LIBS}
+    $<TARGET_FILE:tuyaopen-port> -Wl,--end-group tuyaopen-port tuyaopen-headers pthread)
+foreach(fn IN ITEMS core_kv_get core_kv_set tuya_endpoint_init tuya_endpoint_cert_get
+        tuya_endpoint_domain_get tuya_cert_manager_init tuya_tls_init tuya_lan_enable
+        tuya_sock_loop_shared tuya_sock_loop_is_inited tuya_sock_loop_disable
+        mqtt_client_init mqtt_client_deinit mqtt_client_new mqtt_client_free
+        mqtt_client_connect mqtt_client_disconnect mqtt_client_yield
+        mqtt_client_subscribe mqtt_client_unsubscribe mqtt_client_publish
+        atop_service_version_update_v41 core_semaphore_wait core_system_sleep
+        core_sw_timer_create core_sw_timer_start core_sw_timer_stop
+        core_sw_timer_delete core_sw_timer_is_running iot_ota_busy
+        core_workq_init_delayed core_workq_start_delayed core_workq_stop_delayed
+        tuya_mqtt_protocol_data_publish)
+    target_link_options(iot_suspend PRIVATE "-Wl,--wrap=${fn}")
+endforeach()
+add_test(NAME iot_suspend COMMAND iot_suspend)
+set_tests_properties(iot_suspend PROPERTIES TIMEOUT 15)
