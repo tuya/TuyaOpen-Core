@@ -1169,44 +1169,26 @@ int tuya_device_timer_init(void)
 
     s_ctx.full_sync_timer_id = NULL;
 
-    rt = core_mutex_create_init(&s_ctx.timer_task_list.mutex);
-    if (rt != OPRT_OK) {
-        PR_ERR("timer mutex create failed: %d", rt);
-        return rt;
-    }
+    TUYA_CALL_ERR_RETURN(core_mutex_create_init(&s_ctx.timer_task_list.mutex));
+    TUYA_CALL_ERR_GOTO(core_mutex_create_init(&s_ctx.pending_ack_mutex), release_task_mutex);
 
-    rt = core_mutex_create_init(&s_ctx.pending_ack_mutex);
-    if (rt != OPRT_OK) {
-        PR_ERR("pending ack mutex create failed: %d", rt);
-        core_mutex_release(s_ctx.timer_task_list.mutex);
-        s_ctx.timer_task_list.mutex = NULL;
-        return rt;
-    }
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend,
+                                           SUBSCRIBE_TYPE_NORMAL), unsubscribe);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume,
+                                           SUBSCRIBE_TYPE_NORMAL), unsubscribe);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb,
+                                           SUBSCRIBE_TYPE_ONETIME), unsubscribe);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_RESET, "tuya_device_timer", __device_timer_reset_event_cb,
+                                           SUBSCRIBE_TYPE_ONETIME), unsubscribe);
 
-    rt = core_event_subscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend, SUBSCRIBE_TYPE_NORMAL);
-    if (rt == OPRT_OK) {
-        rt = core_event_subscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume, SUBSCRIBE_TYPE_NORMAL);
-    }
-    if (rt != OPRT_OK) {
-        core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend);
-        core_mutex_release(s_ctx.pending_ack_mutex);
-        core_mutex_release(s_ctx.timer_task_list.mutex);
-        return rt;
-    }
-
-    tuya_mqtt_dispatch_register(PRO_DEV_DA_RESP, "timer_full_syn", "device timer full sync", __on_timer_full_syn_ack_callback, NULL);
-    tuya_mqtt_dispatch_register(PRO_IOT_DA_REQ, "timer_sync", "device timer sync", __on_timer_sync_callback, NULL);
-
-    /* Declare timer capability, reported by tuya_device_meta after time sync.
-     * Changing this value only takes effect after the device is removed in the
-     * APP and re-provisioned with its data cleared. */
-    rt = tuya_device_meta_add_number("timerCapability", 1);
-    if (OPRT_OK != rt) {
-        PR_ERR("add timerCapability failed:%d", rt);
-    }
-
-    core_event_subscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb, SUBSCRIBE_TYPE_ONETIME);
-    core_event_subscribe(EVENT_RESET, "tuya_device_timer", __device_timer_reset_event_cb, SUBSCRIBE_TYPE_ONETIME);
+    /* The capability is reported after time sync. A change requires removal
+     * and re-provisioning with device data cleared. IoT init rolls back the
+     * metadata and dispatch tables if any registration fails. */
+    TUYA_CALL_ERR_GOTO(tuya_device_meta_add_number("timerCapability", 1), unsubscribe);
+    TUYA_CALL_ERR_GOTO(tuya_mqtt_dispatch_register(PRO_DEV_DA_RESP, "timer_full_syn", "device timer full sync",
+                                                  __on_timer_full_syn_ack_callback, NULL), unsubscribe);
+    TUYA_CALL_ERR_GOTO(tuya_mqtt_dispatch_register(PRO_IOT_DA_REQ, "timer_sync", "device timer sync",
+                                                  __on_timer_sync_callback, NULL), unsubscribe);
 
     // Load from kv
     char *kv_str = NULL;
@@ -1225,9 +1207,19 @@ int tuya_device_timer_init(void)
 
     s_ctx.inited = true;
 
-    // tuya_device_timer_dump();
-
     return OPRT_OK;
+
+unsubscribe:
+    core_event_unsubscribe(EVENT_RESET, "tuya_device_timer", __device_timer_reset_event_cb);
+    core_event_unsubscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb);
+    core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume);
+    core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend);
+    core_mutex_release(s_ctx.pending_ack_mutex);
+    s_ctx.pending_ack_mutex = NULL;
+release_task_mutex:
+    core_mutex_release(s_ctx.timer_task_list.mutex);
+    s_ctx.timer_task_list.mutex = NULL;
+    return rt;
 }
 
 void tuya_device_timer_deinit(void)

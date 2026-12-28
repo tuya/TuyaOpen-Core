@@ -55,3 +55,19 @@ foreach(fn IN ITEMS core_thread_create_and_start core_net_close core_net_socket_
 endforeach()
 add_test(NAME lan_suspend COMMAND lan_suspend)
 set_tests_properties(lan_suspend PROPERTIES TIMEOUT 10)
+
+add_executable(iot_init init.c)
+target_compile_options(iot_init PRIVATE -UNDEBUG -Wall)
+target_link_libraries(iot_init PRIVATE -Wl,--start-group ${TUYAOPEN_CORE_LIBS}
+    $<TARGET_FILE:tuyaopen-port> -Wl,--end-group tuyaopen-port tuyaopen-headers pthread)
+foreach(fn IN ITEMS tuya_tls_init tuya_register_center_init core_kv_get core_kv_del
+        core_semaphore_create_init core_semaphore_release core_sw_timer_create core_sw_timer_start
+        core_sw_timer_delete core_workq_init_delayed core_workq_cancel_delayed tuya_ota_init
+        core_thread_create_and_start tuya_iotdns_query_domain_certs http_file_download
+        tuya_mqtt_dispatch_register tuya_device_meta_add_number
+        core_mutex_create_init core_mutex_release core_event_subscribe core_event_unsubscribe)
+    target_link_options(iot_init PRIVATE "-Wl,--wrap=${fn}")
+endforeach()
+add_test(NAME iot_init_rollback COMMAND iot_init)
+add_test(NAME iot_ota_lifecycle COMMAND iot_init ota)
+set_tests_properties(iot_init_rollback iot_ota_lifecycle PROPERTIES TIMEOUT 15)

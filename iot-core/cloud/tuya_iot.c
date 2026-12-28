@@ -869,41 +869,57 @@ static int run_state_reset(tuya_iot_client_t *client)
  */
 int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
 {
-    int ret = OPRT_OK;
-    PR_INFO("tuya_iot_init");
-    if (NULL == client || NULL == config) {
+    int rt;
+    if (!client || !config || !config->productkey || !config->uuid || !config->authkey) {
         return OPRT_INVALID_PARM;
     }
-
-    /* config params check */
-    if (NULL == config->productkey || NULL == config->uuid || NULL == config->authkey) {
-        return OPRT_INVALID_PARM;
+    if (tuya_iot_client_get()) {
+        return OPRT_RESOURCE_NOT_READY;
     }
 
-    /* Initialize all tuya_iot_client_t structs to 0. */
-    memset(client, 0, sizeof(tuya_iot_client_t));
+    /* Claim OTA before clearing a client that might own a standalone context. */
+    tuya_ota_config_t ota_config = {
+        .client = client,
+        .range_size = 4096,
+        .timeout_ms = 5000,
+        .event_cb = config->ota_handler,
+    };
+    TUYA_CALL_ERR_RETURN(tuya_ota_init(&ota_config));
 
-    /* Save the client config */
+    memset(client, 0, sizeof(*client));
     client->config = *config;
-
-    /* Config param dump */
-    // PR_DEBUG("software_ver:%s", client->config.software_ver);
-    // PR_DEBUG("productkey:%s", client->config.productkey);
-    // PR_DEBUG("uuid:%s", client->config.uuid);
-    // PR_DEBUG("authkey:%s", client->config.authkey);
-
-    core_semaphore_create_init(&client->token_get.sem, 0, 1);
-
-    /* Default storage namespace */
-    if (client->config.storage_namespace == NULL) {
-        client->config.storage_namespace = client->config.uuid;
+    if (!client->config.storage_namespace) {
+        client->config.storage_namespace = config->uuid;
     }
-    /* Software timer Init */
-    tuya_tls_init();
-    tuya_register_center_init();
-    tuya_cert_manager_init();
-    /* Load Tuya cloud endpoint config */
-    tuya_endpoint_init();
+
+#if defined(ENABLE_AUTO_ACTIVE) && (ENABLE_AUTO_ACTIVE == 1)
+    TUYA_CALL_ERR_GOTO(tuya_iot_token_get_port_register(client, mqtt_bind_token_get), deinit_ota);
+#endif
+
+    /* These services are shared across client lifetimes. */
+    TUYA_CALL_ERR_GOTO(tuya_tls_init(), deinit_ota);
+    TUYA_CALL_ERR_GOTO(tuya_register_center_init(), deinit_ota);
+    TUYA_CALL_ERR_GOTO(tuya_endpoint_init(), deinit_ota);
+
+    TUYA_CALL_ERR_GOTO(core_semaphore_create_init(&client->token_get.sem, 0, 1), deinit_ota);
+    TUYA_CALL_ERR_GOTO(core_sw_timer_create(check_auto_upgrade_timeout_on, client, &client->check_upgrade_timer),
+                       release_sem);
+
+    /* The certificate manager publishes its callback only after successful
+     * setup and may already be serving other users of TLS. */
+    const bool cert_initialized = tuya_cert_get_tls_event_cb() != NULL;
+    if (!cert_initialized) {
+        TUYA_CALL_ERR_GOTO(tuya_cert_manager_init(), delete_timer);
+    }
+
+    TUYA_CALL_ERR_GOTO(tuya_iot_dp_init(), deinit_cert);
+    TUYA_CALL_ERR_GOTO(tuya_mqtt_dispatch_init(), deinit_dp);
+    TUYA_CALL_ERR_GOTO(tuya_device_meta_init(), deinit_dispatch);
+#if defined(ENABLE_DEVICE_TIMER) && (ENABLE_DEVICE_TIMER == 1)
+    /* Keep this last. Device timer deinit also erases persisted tasks. */
+    TUYA_CALL_ERR_GOTO(tuya_device_timer_init(), deinit_meta);
+#endif
+
     /* Try to read the local activation data.
      * If the reading is successful, the device has been activated. */
     if (activated_data_read(client->config.storage_namespace, &client->activate) == OPRT_OK) {
@@ -918,53 +934,34 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
             client->is_activated = true;
         }
     }
-    tuya_ota_config_t ota_config;
-
-    ota_config.client = client;
-    ota_config.range_size = 4096;
-    ota_config.timeout_ms = 5000;
-    ota_config.event_cb = client->config.ota_handler;
-
-    tuya_ota_init(&ota_config);
-
-    /* Auto check upgrade timer init */
-    ret = core_sw_timer_create(check_auto_upgrade_timeout_on, client, &client->check_upgrade_timer);
-    if (OPRT_OK != ret) {
-        return ret;
-    }
-
-    ret = tuya_mqtt_dispatch_init();
-    if (OPRT_OK != ret) {
-        return ret;
-    }
-
-    ret = tuya_iot_dp_init();
-    if (ret != OPRT_OK) {
-        return ret;
-    }
-
-    ret = tuya_device_meta_init();
-    if (OPRT_OK != ret) {
-        return ret;
-    }
-
-#if defined(ENABLE_DEVICE_TIMER) && (ENABLE_DEVICE_TIMER == 1)
-    ret = tuya_device_timer_init();
-    if (OPRT_OK != ret) {
-        return ret;
-    }
-#endif /* ENABLE_DEVICE_TIMER */
-
-#if defined(ENABLE_AUTO_ACTIVE) && (ENABLE_AUTO_ACTIVE == 1)
-    ret = tuya_iot_token_get_port_register(client, mqtt_bind_token_get);
-    if (OPRT_OK != ret) {
-        return ret;
-    }
-#endif /* ENABLE_AUTO_ACTIVE */
     client->state = STATE_IDLE;
     client->nextstate = STATE_IDLE;
     __atomic_store_n(&s_iot_client_solo, client, __ATOMIC_RELEASE);
-    return ret;
+    return OPRT_OK;
+
+#if defined(ENABLE_DEVICE_TIMER) && (ENABLE_DEVICE_TIMER == 1)
+deinit_meta:
+    tuya_device_meta_deinit();
+#endif
+deinit_dispatch:
+    tuya_mqtt_dispatch_deinit();
+deinit_dp:
+    tuya_iot_dp_deinit();
+deinit_cert:
+    if (!cert_initialized) {
+        tuya_cert_manager_deinit();
+    }
+delete_timer:
+    core_sw_timer_delete(client->check_upgrade_timer);
+    client->check_upgrade_timer = NULL;
+release_sem:
+    core_semaphore_release(client->token_get.sem);
+    client->token_get.sem = NULL;
+deinit_ota:
+    if (tuya_ota_deinit(client) != OPRT_OK) {
+        PR_ERR("OTA rollback failed");
+    }
+    return rt;
 }
 
 /**
@@ -980,7 +977,7 @@ int tuya_iot_init(tuya_iot_client_t *client, const tuya_iot_config_t *config)
  */
 int tuya_iot_start(tuya_iot_client_t *client)
 {
-    if (!client || run_state(client) != STATE_IDLE) {
+    if (!client || client != tuya_iot_client_get() || run_state(client) != STATE_IDLE) {
         return OPRT_COM_ERROR;
     }
 
@@ -1218,12 +1215,19 @@ int tuya_iot_reset(tuya_iot_client_t *client)
  */
 int tuya_iot_destroy(tuya_iot_client_t *client)
 {
-    if (client == NULL) {
+    if (!client || client != tuya_iot_client_get()) {
         return OPRT_INVALID_PARM;
     }
 
     if (__atomic_load_n(&s_waiting, __ATOMIC_SEQ_CST)) {
         return OPRT_RESOURCE_NOT_READY; /* stop and join the yield owner first */
+    }
+
+    /* A pending upgrade either owns OTA already or will see it detached.
+     * Do not tear down any client resources if the worker is still active. */
+    int rt = iot_ota_detach(client);
+    if (rt != OPRT_OK) {
+        return rt;
     }
     __atomic_store_n(&client->state, STATE_EXIT, __ATOMIC_SEQ_CST);
     if (s_wake) {

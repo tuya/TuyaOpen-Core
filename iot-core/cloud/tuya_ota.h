@@ -91,13 +91,25 @@ typedef struct {
 /**
  * @brief Initializes the Tuya OTA (Over-The-Air) module.
  *
- * This function initializes the Tuya OTA module with the provided
- * configuration.
+ * The client owns the OTA context until deinitialization. IoT clients
+ * already manage OTA through tuya_iot_init() and tuya_iot_destroy().
+ * Serialize standalone OTA calls with IoT initialization and destruction.
+ * A second initialization returns OPRT_RESOURCE_NOT_READY until release.
  *
  * @param config Pointer to the Tuya OTA configuration structure.
  * @return Returns 0 on success, or a negative error code on failure.
  */
 int tuya_ota_init(tuya_ota_config_t *config);
+
+/**
+ * @brief Release an idle, independently initialized OTA context.
+ *
+ * @param client The client passed to tuya_ota_init() in config->client.
+ * @return OPRT_OK on release or if already released, OPRT_INVALID_PARM
+ * for a NULL or mismatched client, or OPRT_RESOURCE_NOT_READY while
+ * OTA is busy or the context is managed by a live IoT client.
+ */
+int tuya_ota_deinit(void *client);
 
 /**
  * @brief Starts the OTA (Over-The-Air) upgrade process.
@@ -117,6 +129,8 @@ int tuya_ota_start(cJSON *upgrade);
 
 #ifdef TUYA_IOT_INTERNAL
 bool iot_ota_busy(void);
+/* Detach the managed context before tearing down the IoT client. */
+int iot_ota_detach(void *client);
 #endif
 
 #ifdef __cplusplus

@@ -243,6 +243,10 @@ struct tuya_iot_client_handle {
 /**
  * @brief Initialize the Tuya client implementation
  *
+ * Serialize init and destroy. Only one client may be initialized at once.
+ * After an initialization failure the caller may retry without destroying
+ * the failed client. An already initialized client is left unchanged.
+ *
  * @param client - The context to initialize.
  * @param config - defines the properties of the Tuya connection.
  * @return int - OPRT_OK successful or error code.
@@ -308,7 +312,7 @@ int tuya_iot_reset(tuya_iot_client_t *client);
 int tuya_iot_reconnect(tuya_iot_client_t *client);
 
 /**
- * @brief Destroy the Tuya client and release resources.
+ * @brief Destroy the currently initialized Tuya client and release its resources.
  *
  * @param client - The Tuya client context.
  * @return int - OPRT_OK successful or error code.

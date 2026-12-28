@@ -35,12 +35,24 @@ typedef struct {
 int tuya_ota_upgrade_status_report(tuya_ota_t *handle, int status);
 int tuya_ota_upgrade_progress_report(tuya_ota_t *handle, int percent);
 
-static tuya_ota_t *s_ota_ctx;
-static bool s_upgrading;
+static tuya_ota_t *s_ota_ctx = NULL;
+static bool s_ota_busy = false;
 
 bool iot_ota_busy(void)
 {
-    return __atomic_load_n(&s_upgrading, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&s_ota_busy, __ATOMIC_ACQUIRE);
+}
+
+/* Reserve the context before reading it. A started upgrade keeps the
+ * reservation until its worker finishes. */
+static bool ota_try_acquire(void)
+{
+    return !__atomic_exchange_n(&s_ota_busy, true, __ATOMIC_ACQ_REL);
+}
+
+static void ota_release(void)
+{
+    __atomic_store_n(&s_ota_busy, false, __ATOMIC_RELEASE);
 }
 
 static void file_download_event_cb(http_download_event_id_t id, http_download_event_t *event)
@@ -155,18 +167,54 @@ static void file_download_event_cb(http_download_event_id_t id, http_download_ev
  */
 int tuya_ota_init(tuya_ota_config_t *config)
 {
-    if (s_ota_ctx) {
-        return OPRT_OK;
+    if (!config || !config->client) {
+        return OPRT_INVALID_PARM;
+    }
+    if (!ota_try_acquire()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    if (s_ota_ctx || tuya_iot_client_get()) {
+        ota_release();
+        return OPRT_RESOURCE_NOT_READY;
     }
 
     s_ota_ctx = core_malloc(sizeof(tuya_ota_t));
     if (NULL == s_ota_ctx) {
+        ota_release();
         return OPRT_MALLOC_FAILED;
     }
     memset(s_ota_ctx, 0, sizeof(tuya_ota_t));
-    memcpy(&s_ota_ctx->config, config, sizeof(tuya_ota_config_t));
-
+    s_ota_ctx->config = *config;
+    ota_release();
     return OPRT_OK;
+}
+
+int tuya_ota_deinit(void *client)
+{
+    if (client && tuya_iot_client_get() == client) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    return iot_ota_detach(client);
+}
+
+int iot_ota_detach(void *client)
+{
+    if (!client) {
+        return OPRT_INVALID_PARM;
+    }
+    if (!ota_try_acquire()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+
+    int rt = OPRT_OK;
+    if (s_ota_ctx && s_ota_ctx->config.client != client) {
+        rt = OPRT_INVALID_PARM;
+    } else if (s_ota_ctx) {
+        core_free(s_ota_ctx);
+        s_ota_ctx = NULL;
+    }
+    ota_release();
+    return rt;
 }
 
 static void ota_process_thread_func(void *arg)
@@ -191,7 +239,7 @@ static void ota_process_thread_func(void *arg)
 
     http_file_download(&download_cfg);
     core_free(cert);
-    __atomic_store_n(&s_upgrading, false, __ATOMIC_RELEASE);
+    ota_release();
     iot_work_end();
 }
 
@@ -211,12 +259,6 @@ int tuya_ota_start(cJSON *upgrade)
 {
     int rt = OPRT_OK;
 
-    tuya_ota_t *ota = s_ota_ctx;
-    if (ota == NULL) {
-        PR_ERR("ota context not initialized");
-        return OPRT_INVALID_PARM;
-    }
-
     cJSON *type_item = cJSON_GetObjectItem(upgrade, "type");
     cJSON *size_item = cJSON_GetObjectItem(upgrade, "size");
     cJSON *url_item = cJSON_GetObjectItem(upgrade, "httpsUrl");
@@ -232,9 +274,17 @@ int tuya_ota_start(cJSON *upgrade)
     if (!iot_work_begin()) {
         return OPRT_RESOURCE_NOT_READY;
     }
-    if (__atomic_exchange_n(&s_upgrading, true, __ATOMIC_ACQ_REL)) {
+    if (!ota_try_acquire()) {
         iot_work_end();
         return OPRT_RESOURCE_NOT_READY;
+    }
+
+    tuya_ota_t *ota = s_ota_ctx;
+    if (ota == NULL) {
+        ota_release();
+        iot_work_end();
+        PR_ERR("ota context not initialized");
+        return OPRT_INVALID_PARM;
     }
 
     ota->channel = type_item->valueint;
@@ -252,7 +302,7 @@ int tuya_ota_start(cJSON *upgrade)
     thrd_param.thrdname = "tuya_ota";
     rt = core_thread_create_and_start(&(ota->upgrade_thrd), NULL, NULL, ota_process_thread_func, ota, &thrd_param);
     if (rt != OPRT_OK) {
-        __atomic_store_n(&s_upgrading, false, __ATOMIC_RELEASE);
+        ota_release();
         iot_work_end();
     }
 
