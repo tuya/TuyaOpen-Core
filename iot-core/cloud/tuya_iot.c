@@ -104,7 +104,9 @@ static unsigned int s_power;
 static unsigned int s_jobs;
 static SEM_HANDLE s_wake;
 static bool s_waiting;
-static bool s_services_paused;
+/* A failed dispatch can leave some subscribers paused. Retry the event
+ * from yield, or resume those subscribers on start after cancellation. */
+static enum { SERVICES_RUNNING, SERVICES_PAUSING, SERVICES_PAUSED } s_service_state;
 
 static unsigned int power_state(void)
 {
@@ -173,12 +175,18 @@ void iot_power_unsubscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVEN
 
 static int pause_services(tuya_iot_client_t *client, bool pause)
 {
-    if (pause == s_services_paused) {
+    if (!pause && s_service_state == SERVICES_RUNNING) {
         return OPRT_OK;
     }
-    /* MQTT connected will rearm the upgrade check on the new link. */
-    if (pause && client->check_upgrade_timer) {
-        core_sw_timer_stop(client->check_upgrade_timer);
+    if (pause) {
+        s_service_state = SERVICES_PAUSING;
+        /* MQTT connected will rearm the upgrade check on the new link. */
+        if (client->check_upgrade_timer) {
+            int ret = core_sw_timer_stop(client->check_upgrade_timer);
+            if (ret != OPRT_OK) {
+                return ret;
+            }
+        }
     }
 #if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
     if (!pause) {
@@ -190,7 +198,7 @@ static int pause_services(tuya_iot_client_t *client, bool pause)
 #endif
     int ret = core_event_publish(pause ? EVENT_IOT_SUSPEND : EVENT_IOT_RESUME, client);
     if (ret == OPRT_OK) {
-        s_services_paused = pause;
+        s_service_state = pause ? SERVICES_PAUSED : SERVICES_RUNNING;
     }
     return ret;
 }
@@ -1099,7 +1107,7 @@ static int run_power_transition(tuya_iot_client_t *client)
                 return ret;
             }
         }
-        if (!s_services_paused) {
+        if (s_service_state == SERVICES_RUNNING) {
 #if defined(ENABLE_BLUETOOTH) && (ENABLE_BLUETOOTH == 1)
             int ret = iot_ble_pause(true);
             if (ret != OPRT_OK) {
@@ -1114,6 +1122,8 @@ static int run_power_transition(tuya_iot_client_t *client)
             if (power_state() != IOT_SUSPEND_PENDING) {
                 return OPRT_OK; /* stop/reset from a disconnect callback */
             }
+        }
+        if (s_service_state != SERVICES_PAUSED) {
             int status = pause_services(client, true);
             if (status != OPRT_OK) {
                 return status;

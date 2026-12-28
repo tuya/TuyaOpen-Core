@@ -111,30 +111,41 @@ static timer_task_ctx_t s_ctx;
  * the pending operations themselves to decide whether to rearm them. */
 static int device_timer_suspend(void *data)
 {
-    if (s_ctx.timer_check_timer_id) {
-        core_sw_timer_stop(s_ctx.timer_check_timer_id);
+    const TIMER_ID timers[] = {s_ctx.timer_check_timer_id, s_ctx.full_sync_timer_id, s_ctx.kv_timer_id};
+    int first_error = OPRT_OK;
+
+    for (size_t i = 0; i < sizeof(timers) / sizeof(timers[0]); i++) {
+        if (!timers[i]) {
+            continue;
+        }
+        int ret = core_sw_timer_stop(timers[i]);
+        if (ret != OPRT_OK && first_error == OPRT_OK) {
+            first_error = ret;
+        }
     }
-    if (s_ctx.full_sync_timer_id) {
-        core_sw_timer_stop(s_ctx.full_sync_timer_id);
-    }
-    if (s_ctx.kv_timer_id) {
-        core_sw_timer_stop(s_ctx.kv_timer_id);
-    }
-    return OPRT_OK;
+    return first_error;
 }
 
 static int device_timer_resume(void *data)
 {
+    int check_ret = OPRT_OK;
+    int sync_ret = OPRT_OK;
+    int kv_ret = OPRT_OK;
+
     if (s_ctx.timer_check_timer_id) {
-        core_sw_timer_start(s_ctx.timer_check_timer_id, TIMER_CHECK_TIMER_MS, CORE_TIMER_CYCLE);
+        check_ret = core_sw_timer_start(s_ctx.timer_check_timer_id, TIMER_CHECK_TIMER_MS, CORE_TIMER_CYCLE);
     }
     if (s_ctx.full_sync_timer_id && s_ctx.full_sync_in_progress) {
-        core_sw_timer_start(s_ctx.full_sync_timer_id, FULL_SYNC_CHECK_TIMER_MS, CORE_TIMER_ONCE);
+        sync_ret = core_sw_timer_start(s_ctx.full_sync_timer_id, FULL_SYNC_CHECK_TIMER_MS, CORE_TIMER_ONCE);
     }
     if (s_ctx.kv_timer_id && !tuya_slist_empty(&s_ctx.pending_ack_list)) {
-        core_sw_timer_start(s_ctx.kv_timer_id, KV_WRITE_DELAY_MS, CORE_TIMER_ONCE);
+        kv_ret = core_sw_timer_start(s_ctx.kv_timer_id, KV_WRITE_DELAY_MS, CORE_TIMER_ONCE);
     }
-    return OPRT_OK;
+
+    if (check_ret != OPRT_OK) {
+        return check_ret;
+    }
+    return sync_ret != OPRT_OK ? sync_ret : kv_ret;
 }
 
 /***********************************************************

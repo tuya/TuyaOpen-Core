@@ -289,7 +289,8 @@ bool iot_work_begin(void);
 void iot_work_end(void);
 bool iot_suspending(void);
 
-/* Callbacks run synchronously under the event lock. Never wait for jobs here. */
+/* Callbacks run synchronously under the event lock. Never wait for jobs here.
+ * Return errors to yield and allow repeated calls when a transition retries. */
 int iot_power_subscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb);
 void iot_power_unsubscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb);
 #endif
@@ -320,6 +321,9 @@ int tuya_iot_destroy(tuya_iot_client_t *client);
 
 /**
  * @brief Loop called to yield the current thread to the underlying Tuya client.
+ *
+ * A failed suspend/resume dispatch returns the first subscriber error.
+ * The transition stays pending for retry without a completion notification.
  *
  * @param client - The Tuya client context.
  * @return int - OPRT_OK successful or error code.
