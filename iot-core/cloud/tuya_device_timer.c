@@ -84,7 +84,7 @@ typedef struct {
     uint8_t inited;
 
     // full sync
-    uint8_t need_full_sync;
+    bool need_full_sync; /* A request is due but has not been sent. */
     uint8_t full_sync_in_progress;
     TIMER_ID full_sync_timer_id;
     int full_sync_total;          // total timer count expected from cloud during full sync
@@ -713,13 +713,38 @@ static void __timer_check_timer_cb_run(TIMER_ID timer_id, void *arg)
     core_mutex_unlock(s_ctx.timer_task_list.mutex);
 }
 
+static void retry_full_sync(void);
+
+static void retry_full_sync_work(void *data)
+{
+    (void)data;
+    if (s_ctx.inited) {
+        retry_full_sync();
+    }
+    iot_work_end();
+}
+
+static int device_timer_connected(void *data)
+{
+    (void)data;
+    if (!iot_work_pending(&s_ctx.need_full_sync) || !iot_work_begin()) {
+        return OPRT_OK;
+    }
+
+    /* Publish outside the MQTT connection callback and its transport lock. */
+    int rt = core_workq_schedule(WORKQ_SYSTEM, retry_full_sync_work, NULL);
+    if (rt != OPRT_OK) {
+        iot_work_end();
+    }
+    return rt;
+}
+
 static int __device_timer_task_event_cb(void *data)
 {
     (void)data;
 
-    if (s_ctx.need_full_sync) {
-        tuya_device_timer_full_sync_req();
-    }
+    /* The initial request waits for the timer capability report. */
+    tuya_device_timer_full_sync_req();
 
     if (s_ctx.timer_check_timer_id == NULL) {
         core_sw_timer_create(__timer_check_timer_cb, NULL, &s_ctx.timer_check_timer_id);
@@ -1176,6 +1201,8 @@ int tuya_device_timer_init(void)
                                            SUBSCRIBE_TYPE_NORMAL), unsubscribe);
     TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume,
                                            SUBSCRIBE_TYPE_NORMAL), unsubscribe);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_MQTT_CONNECTED, "tuya_device_timer", device_timer_connected,
+                                           SUBSCRIBE_TYPE_NORMAL), unsubscribe);
     TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb,
                                            SUBSCRIBE_TYPE_ONETIME), unsubscribe);
     TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_RESET, "tuya_device_timer", __device_timer_reset_event_cb,
@@ -1200,9 +1227,6 @@ int tuya_device_timer_init(void)
         core_mutex_unlock(s_ctx.timer_task_list.mutex);
         Free(kv_str);
         kv_str = NULL;
-        s_ctx.need_full_sync = 1;
-    } else {
-        s_ctx.need_full_sync = 1;
     }
 
     s_ctx.inited = true;
@@ -1211,6 +1235,7 @@ int tuya_device_timer_init(void)
 
 unsubscribe:
     core_event_unsubscribe(EVENT_RESET, "tuya_device_timer", __device_timer_reset_event_cb);
+    core_event_unsubscribe(EVENT_MQTT_CONNECTED, "tuya_device_timer", device_timer_connected);
     core_event_unsubscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb);
     core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume);
     core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend);
@@ -1230,6 +1255,7 @@ void tuya_device_timer_deinit(void)
 
     core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend);
     core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume);
+    core_event_unsubscribe(EVENT_MQTT_CONNECTED, "tuya_device_timer", device_timer_connected);
     core_event_unsubscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb);
 
     if (s_ctx.timer_check_timer_id != NULL) {
@@ -1338,8 +1364,15 @@ static void __full_sync_timer_cb(TIMER_ID timer_id, void *arg)
 
 static void __full_sync_timer_cb_run(TIMER_ID timer_id, void *arg)
 {
-    (void)timer_id;
     (void)arg;
+    if (!s_ctx.inited || timer_id != s_ctx.full_sync_timer_id || core_sw_timer_is_running(timer_id)) {
+        return;
+    }
+    /* A failed publish has no response or pending ACKs to time out. */
+    if (!s_ctx.full_sync_in_progress) {
+        retry_full_sync();
+        return;
+    }
 
     PR_ERR("full sync timeout (15s), received %d/%d",
            s_ctx.full_sync_received_count, s_ctx.full_sync_total);
@@ -1358,35 +1391,59 @@ static void __full_sync_timer_cb_run(TIMER_ID timer_id, void *arg)
     tuya_device_timer_full_sync_req();
 }
 
-void tuya_device_timer_full_sync_req(void)
+/* The timeout and MQTT connection notification can race. Only one of
+ * them should publish a pending request. No polling while disconnected. */
+static void retry_full_sync(void)
 {
+    tuya_iot_client_t *client = tuya_iot_client_get();
+    if (!client || !tuya_mqtt_connected(&client->mqctx) || iot_suspending()) {
+        return;
+    }
+
+    if (!iot_work_take_pending(&s_ctx.need_full_sync)) {
+        return;
+    }
+
+    if (!s_ctx.full_sync_timer_id) {
+        int rt = core_sw_timer_create(__full_sync_timer_cb, NULL, &s_ctx.full_sync_timer_id);
+        if (rt != OPRT_OK) {
+            iot_work_mark_pending(&s_ctx.need_full_sync);
+            PR_ERR("create full sync timer failed: %d", rt);
+            return;
+        }
+    }
+
     const char buf[] = "{\"reqType\":\"timer_full_syn\"}";
-
-    if (!s_ctx.inited) {
-        return;
-    }
-
-    tuya_iot_client_t *client = NULL;
-    client = tuya_iot_client_get();
-    if (client == NULL) {
-        return;
-    }
-
-    if (tuya_mqtt_protocol_data_publish(&client->mqctx, PRO_DEV_DA_REQ, (const uint8_t *)buf, (uint16_t)sizeof(buf) - 1) != OPRT_OK) {
-        PR_ERR("timer full sync req failed");
+    int rt = tuya_mqtt_protocol_data_publish(&client->mqctx, PRO_DEV_DA_REQ, (const uint8_t *)buf, sizeof(buf) - 1);
+    if (rt != OPRT_OK) {
+        PR_ERR("timer full sync req failed: %d", rt);
+        iot_work_mark_pending(&s_ctx.need_full_sync);
+        if (!tuya_mqtt_connected(&client->mqctx)) {
+            return;
+        }
     } else {
         s_ctx.full_sync_in_progress = 1;
         s_ctx.full_sync_received_count = 0;
         s_ctx.full_sync_total = 0;
-        if (s_ctx.full_sync_timer_id == NULL) {
-            core_sw_timer_create(__full_sync_timer_cb, NULL, &s_ctx.full_sync_timer_id);
-        }
-        core_sw_timer_start(s_ctx.full_sync_timer_id, FULL_SYNC_CHECK_TIMER_MS, CORE_TIMER_ONCE);
 
         // Clear all timer items
         core_mutex_lock(s_ctx.timer_task_list.mutex);
         __timer_list_clear();
         core_mutex_unlock(s_ctx.timer_task_list.mutex);
+    }
+    /* Reuse the response timeout for transient publish failures. */
+    rt = core_sw_timer_start(s_ctx.full_sync_timer_id, FULL_SYNC_CHECK_TIMER_MS, CORE_TIMER_ONCE);
+    if (rt != OPRT_OK) {
+        iot_work_mark_pending(&s_ctx.need_full_sync);
+        PR_ERR("start full sync timer failed: %d", rt);
+    }
+}
+
+void tuya_device_timer_full_sync_req(void)
+{
+    if (s_ctx.inited) {
+        iot_work_mark_pending(&s_ctx.need_full_sync);
+        retry_full_sync();
     }
 }
 

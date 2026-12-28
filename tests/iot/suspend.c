@@ -26,6 +26,7 @@ static int connections, disconnections, loops, suspended, resumed, inits, cancel
 static sem_t parked;
 static bool observe_wait, fail_disconnect, meta_running;
 static int full_syncs;
+static bool fail_sync = false;
 static bool dp_running;
 static bool fail_dp_init;
 static TIMER_ID fail_timer;
@@ -99,9 +100,11 @@ int __wrap_core_workq_stop_delayed(DELAYED_WORK_HANDLE h)
 }
 int __wrap_tuya_mqtt_protocol_data_publish(tuya_mqtt_context_t *ctx, uint16_t id, const uint8_t *data, uint16_t len)
 {
-    assert(id == PRO_DEV_DA_REQ);
+    assert(id == PRO_DEV_DA_REQ && tuya_mqtt_connected(ctx));
+    const char request[] = "{\"reqType\":\"timer_full_syn\"}";
+    assert(len == sizeof(request) - 1 && !memcmp(data, request, len));
     full_syncs++;
-    return OPRT_OK;
+    return fail_sync ? OPRT_COM_ERROR : OPRT_OK;
 }
 
 static bool network_check(void) { return online; }
@@ -172,6 +175,7 @@ static struct {
     void *arg;
     bool running;
     unsigned starts;
+    TIME_MS interval;
 } timers[8];
 static int created;
 int __wrap_core_sw_timer_create(CORE_TIMER_CB cb, void *arg, TIMER_ID *out)
@@ -186,6 +190,7 @@ int __wrap_core_sw_timer_start(TIMER_ID t, TIME_MS ms, TIMER_TYPE type)
 {
     if (t == fail_timer)
         return OPRT_TIMEOUT;
+    ((typeof(timers[0]) *)t)->interval = ms;
     ((typeof(timers[0]) *)t)->starts++;
     ((typeof(timers[0]) *)t)->running = true;
     return OPRT_OK;
@@ -256,23 +261,29 @@ static void *yield_once(void *arg)
     step();
     return NULL;
 }
-static void connect_again(void)
+static void connect_and_check(int expected_inits)
 {
     online = true;
     for (int i = 0; i < 10 && !tuya_iot_is_connected(); i++)
         step();
-    assert(tuya_iot_is_connected() && inits == 1);
-    unsigned count = 0, dispatch = 0;
+    assert(tuya_iot_is_connected() && inits == expected_inits);
+    unsigned count = 0, responses = 0, requests = 0;
     for (tuya_protocol_handle_t *p = client.mqctx.protocol_list; p; p = p->next) {
         count++;
-        if (p->id == PRO_DEV_DA_RESP || p->id == PRO_IOT_DA_REQ)
-            dispatch++;
+        if (p->id == PRO_DEV_DA_RESP)
+            responses++;
+        if (p->id == PRO_IOT_DA_REQ)
+            requests++;
     }
-    assert(count == 7 && dispatch == 2);
+    assert(count == 7 && responses == 1 && requests == 1);
     unsigned subscriptions = 0;
     for (mqtt_subscribe_handle_t *p = client.mqctx.subscribe_list; p; p = p->next)
         subscriptions++;
     assert(subscriptions == 3);
+}
+static void connect_again(void)
+{
+    connect_and_check(1);
 }
 
 int __real_tuya_cert_manager_init(void);
@@ -527,6 +538,64 @@ static void test_lan_resume(void)
     assert(resumed == 2 && resume_events == 2);
 }
 
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+static bool timer_test = false;
+static WORKQUEUE_CB recovery = NULL;
+
+int __real_core_workq_schedule(WORKQ_SERVICE_E, WORKQUEUE_CB, void *);
+int __wrap_core_workq_schedule(WORKQ_SERVICE_E service, WORKQUEUE_CB cb, void *data)
+{
+    if (!timer_test)
+        return __real_core_workq_schedule(service, cb, data);
+    assert(service == WORKQ_SYSTEM && !data && !recovery);
+    recovery = cb;
+    return OPRT_OK;
+}
+
+static void expire_full_sync(void)
+{
+    assert(timers[1].running && timers[1].interval == 15000);
+    timers[1].running = false;
+    timers[1].cb((TIMER_ID)&timers[1], timers[1].arg);
+}
+
+static void test_timer_recovery(void)
+{
+    connect_again();
+    assert(!full_syncs && !recovery); /* wait for the capability report */
+    fail_sync = true;
+    assert(!core_event_publish(EVENT_DEVICE_META_REPORT, NULL));
+    assert(full_syncs == 1 && created == 3);
+    fail_sync = false;
+    expire_full_sync();
+    assert(full_syncs == 2);
+
+    /* The response timeout expires offline. Retry once after reconnect. */
+    assert(!tuya_iot_suspend(&client));
+    step();
+    online = false;
+    assert(!tuya_iot_resume(&client));
+    step();
+    expire_full_sync();
+    assert(full_syncs == 2 && !timers[1].running && timers[2].running);
+    connect_again();
+    assert(recovery && full_syncs == 2);
+    recovery(NULL);
+    recovery = NULL;
+    assert(full_syncs == 3 && timers[1].running);
+    assert(!core_event_publish(EVENT_MQTT_CONNECTED, &client));
+    assert(!recovery && full_syncs == 3);
+
+    /* Stop destroys MQTT. A new context needs both dispatch handlers. */
+    assert(!tuya_iot_stop(&client));
+    step();
+    step();
+    assert(!tuya_iot_start(&client));
+    connect_and_check(2);
+    assert(!recovery && full_syncs == 3);
+}
+#endif
+
 static void test_event_errors(void)
 {
     connect_again();
@@ -743,6 +812,11 @@ int main(int argc, char **argv)
                              .network_check = network_check};
     bool event_errors = argc == 2 && !strcmp(argv[1], "event-errors");
     bool lan_resume = argc == 2 && !strcmp(argv[1], "lan-resume");
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+    timer_test = argc == 2 && !strcmp(argv[1], "timer-recovery");
+    if (timer_test)
+        cfg.event_handler = count_completions;
+#endif
     if (event_errors || lan_resume)
         cfg.event_handler = count_completions;
     assert(!tuya_iot_init(&client, &cfg));
@@ -753,6 +827,11 @@ int main(int argc, char **argv)
     strcpy(client.activate.devid, "demo");
     assert(!tuya_iot_start(&client));
     step();
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+    if (timer_test) {
+        test_timer_recovery();
+    } else
+#endif
     if (event_errors) {
         test_event_errors();
     } else {

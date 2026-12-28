@@ -179,18 +179,29 @@ static void __mqtt_event_callback(tuya_protocol_event_t *event)
 
 static int __mqtt_dispatch_init_cb(void *data)
 {
-    tuya_mqtt_context_t *mqctx = &tuya_iot_client_get()->mqctx;
-
-    for (int i = 0; i < DISPATCH_PROTOCOL_CNT; i++) {
-        TUYA_MQTT_DISPATCH_MGR_T *mgr = &sg_mqtt_dispatch_mgr[i];
-        if (mgr == NULL) {
-            PR_ERR("invalid parameters");
-            return OPRT_INVALID_PARM;
-        }
-        tuya_mqtt_protocol_register(mqctx, mgr->protocol_id, mgr->callback, mgr);
-        PR_DEBUG("tuya_mqtt_dispatch_init register protocol_id:%d", mgr->protocol_id);
+    tuya_iot_client_t *client = data;
+    if (!client || client != tuya_iot_client_get()) {
+        return OPRT_INVALID_PARM;
     }
 
+    /* Suspend keeps the protocol list. Stop destroys it, so check the
+     * current context on each connection before registering handlers. */
+    tuya_mqtt_context_t *mqctx = &client->mqctx;
+    for (int i = 0; i < DISPATCH_PROTOCOL_CNT; i++) {
+        TUYA_MQTT_DISPATCH_MGR_T *mgr = &sg_mqtt_dispatch_mgr[i];
+        tuya_protocol_handle_t *p = mqctx->protocol_list;
+        while (p && (p->id != mgr->protocol_id || p->cb != mgr->callback)) {
+            p = p->next;
+        }
+        if (!p) {
+            int rt = tuya_mqtt_protocol_register(mqctx, mgr->protocol_id, mgr->callback, mgr);
+            if (rt != OPRT_OK) {
+                PR_ERR("register protocol %d failed: %d", mgr->protocol_id, rt);
+                return rt;
+            }
+            PR_DEBUG("tuya_mqtt_dispatch_init register protocol_id:%d", mgr->protocol_id);
+        }
+    }
     return OPRT_OK;
 }
 
@@ -213,7 +224,7 @@ OPERATE_RET tuya_mqtt_dispatch_init(void)
         }
     }
     rt = core_event_subscribe(EVENT_MQTT_CONNECTED, "tuya_mqtt_dispatch", __mqtt_dispatch_init_cb,
-                              SUBSCRIBE_TYPE_ONETIME);
+                              SUBSCRIBE_TYPE_NORMAL);
     if (rt != OPRT_OK && !initialized) {
         tuya_mqtt_dispatch_deinit();
     }
