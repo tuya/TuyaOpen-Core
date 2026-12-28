@@ -26,6 +26,10 @@
 
 应用使用 `TUYA_EVENT_IOT_SUSPENDED` 和 `TUYA_EVENT_IOT_RESUMED` 判断完成。状态机直接在 yield 线程调用应用的 `event_handler`。内部挂起事件发布后，LAN 线程可能还在退出，此时仍需继续调用 yield。
 
+需要等待完成通知的应用应在初始化时设置 `event_handler`。未设置回调时，状态切换仍会执行，但应用收不到完成通知。单线程应用如果在挂起完成后继续调用 yield，会阻塞等待其他线程唤醒。
+
+同一次切换中，重复提交成功的同类请求只会收到一次完成通知。完成回调中可以直接请求下一次挂起或恢复，由后续 yield 执行。恢复过程中，如果 stop 或 reset 在状态切换完成前打断恢复，本轮不会发出 `TUYA_EVENT_IOT_RESUMED`。
+
 ## 如何驱动 yield
 
 - **单线程应用**在事件回调里记录挂起完成标志，让本轮 yield 返回。收到挂起完成事件后暂停调用 yield，唤醒后先调用 resume，再继续调用 yield。

@@ -409,10 +409,15 @@ static int schedule_reset(tuya_iot_client_t *client, tuya_reset_type_t type)
     client->reset_type = type;
     client->state = STATE_RESET;
     core_mutex_unlock(s_runtime.mutex);
-    client->event.id = TUYA_EVENT_RESET;
-    client->event.type = TUYA_DATE_TYPE_INTEGER;
-    client->event.value.asInteger = type;
-    iot_dispatch_event(client);
+    /* A reset requested from an application callback must leave its event intact. */
+    if (client->config.event_handler) {
+        tuya_event_msg_t event = {
+            .id = TUYA_EVENT_RESET,
+            .type = TUYA_DATE_TYPE_INTEGER,
+            .value.asInteger = type,
+        };
+        client->config.event_handler(client, &event);
+    }
     if (previous == STATE_SUSPENDED) {
         wake_yield();
     }
@@ -1263,6 +1268,11 @@ static int run_state_resuming(tuya_iot_client_t *client)
     if (ret != OPRT_OK) {
         return ret;
     }
+    if (run_state(client) != STATE_RESUMING) {
+        return OPRT_OK;
+    }
+    /* A stop or reset during LAN startup can still cancel this resume. */
+    try_start_lan();
     /* Before MQTT init, continue exactly where startup left off. */
     if (tuya_mqtt_is_initialized(&client->mqctx)) {
         client->nextstate = STATE_NETWORK_RECONNECT;
@@ -1270,7 +1280,6 @@ static int run_state_resuming(tuya_iot_client_t *client)
     if (!advance_state(client, STATE_RESUMING, client->nextstate)) {
         return OPRT_OK;
     }
-    try_start_lan();
     client->event.id = TUYA_EVENT_IOT_RESUMED;
     client->event.type = TUYA_DATE_TYPE_UNDEFINED;
     return iot_dispatch_event(client);
