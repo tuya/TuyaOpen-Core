@@ -8,8 +8,8 @@ option(CONFIG_ENABLE_AUTO_ACTIVE "Automatically register direct MQTT auto-activa
 option(CONFIG_ENABLE_TUYA_P2P "Build tuya_p2p subtree" OFF)
 # The P2P ICE/STUN/TURN stack is the vendored libre (baresip/re) subset; there
 # is no backend selection: enabling CONFIG_ENABLE_TUYA_P2P is enough.
-# The LAN (local link) service (lan/tuya_lan.c) is always built, as upstream:
-# it has no build switch.
+# Keep the LAN API and shared socket loop available for explicit use.
+option(CONFIG_DISABLE_LAN_AUTO_START "Do not start LAN automatically from IoT Core" OFF)
 option(CONFIG_ENABLE_LOCAL_STORE "Build tuya_p2p/local_store" OFF)
 option(CONFIG_ENABLE_IPC_RING_BUFFER "Build tuya_p2p/svc_ring_buffer" OFF)
 option(CONFIG_ENABLE_AI_COMPONENTS "Build the agent-core component layer on top of tuya_ai_service" OFF)
@@ -44,6 +44,7 @@ foreach(_tuyaopen_opt
     CONFIG_ENABLE_DEVICE_TIMER
     CONFIG_ENABLE_AUTO_ACTIVE
     CONFIG_ENABLE_TUYA_P2P
+    CONFIG_DISABLE_LAN_AUTO_START
     CONFIG_ENABLE_LOCAL_STORE
     CONFIG_ENABLE_IPC_RING_BUFFER
     CONFIG_ENABLE_AI_COMPONENTS

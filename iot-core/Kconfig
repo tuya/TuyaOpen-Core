@@ -19,6 +19,14 @@ menu "Configure Tuya IoT Service"
             3: Resource-rich devices; two-way authentication with a security chip.
 
 
+    config DISABLE_LAN_AUTO_START
+        bool "Disable automatic LAN startup in IoT Core"
+        default n
+        help
+            Use this for products that do not offer local control, such as
+            cellular-only devices. The application can still enable LAN
+            explicitly. The socket loop remains available to other services.
+
     config ENABLE_DEVICE_TIMER
         bool "ENABLE_DEVICE_TIMER: Enable Tuya device timer (cloud scheduled task) function"
         default n

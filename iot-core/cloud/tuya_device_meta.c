@@ -129,7 +129,10 @@ OPERATE_RET tuya_device_meta_init(void)
         return rt;
     }
 
-    rt = iot_power_subscribe("tuya_device_meta", meta_suspend, meta_resume);
+    rt = core_event_subscribe(EVENT_IOT_SUSPEND, "tuya_device_meta", meta_suspend, SUBSCRIBE_TYPE_NORMAL);
+    if (rt == OPRT_OK) {
+        rt = core_event_subscribe(EVENT_IOT_RESUME, "tuya_device_meta", meta_resume, SUBSCRIBE_TYPE_NORMAL);
+    }
     if (rt == OPRT_OK) {
         rt = core_event_subscribe(EVENT_TIME_SYNC, "tuya_device_meta", __device_meta_event_cb, SUBSCRIBE_TYPE_ONETIME);
     }
@@ -141,7 +144,8 @@ OPERATE_RET tuya_device_meta_init(void)
 
 OPERATE_RET tuya_device_meta_deinit(void)
 {
-    iot_power_unsubscribe("tuya_device_meta", meta_suspend, meta_resume);
+    core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_meta", meta_suspend);
+    core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_device_meta", meta_resume);
     core_event_unsubscribe(EVENT_TIME_SYNC, "tuya_device_meta", __device_meta_event_cb);
     if (s_meta.mutex != NULL) {
         core_mutex_release(s_meta.mutex);

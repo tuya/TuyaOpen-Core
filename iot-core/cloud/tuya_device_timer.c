@@ -1183,8 +1183,12 @@ int tuya_device_timer_init(void)
         return rt;
     }
 
-    rt = iot_power_subscribe("tuya_device_timer", device_timer_suspend, device_timer_resume);
+    rt = core_event_subscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend, SUBSCRIBE_TYPE_NORMAL);
+    if (rt == OPRT_OK) {
+        rt = core_event_subscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume, SUBSCRIBE_TYPE_NORMAL);
+    }
     if (rt != OPRT_OK) {
+        core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend);
         core_mutex_release(s_ctx.pending_ack_mutex);
         core_mutex_release(s_ctx.timer_task_list.mutex);
         return rt;
@@ -1232,7 +1236,8 @@ void tuya_device_timer_deinit(void)
         return;
     }
 
-    iot_power_unsubscribe("tuya_device_timer", device_timer_suspend, device_timer_resume);
+    core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_device_timer", device_timer_suspend);
+    core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_device_timer", device_timer_resume);
     core_event_unsubscribe(EVENT_DEVICE_META_REPORT, "tuya_device_timer", __device_timer_task_event_cb);
 
     if (s_ctx.timer_check_timer_id != NULL) {

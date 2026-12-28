@@ -12,7 +12,7 @@ target_compile_options(iot_suspend PRIVATE -UNDEBUG -Wall)
 target_link_libraries(iot_suspend PRIVATE -Wl,--start-group ${TUYAOPEN_CORE_LIBS}
     $<TARGET_FILE:tuyaopen-port> -Wl,--end-group tuyaopen-port tuyaopen-headers pthread)
 foreach(fn IN ITEMS core_kv_get core_kv_set tuya_endpoint_init tuya_endpoint_cert_get
-        tuya_endpoint_domain_get tuya_cert_manager_init tuya_tls_init tuya_lan_enable
+        tuya_endpoint_domain_get tuya_endpoint_get tuya_cert_manager_init tuya_tls_init tuya_lan_enable
         tuya_sock_loop_shared tuya_sock_loop_is_inited tuya_sock_loop_disable
         mqtt_client_init mqtt_client_deinit mqtt_client_new mqtt_client_free
         mqtt_client_connect mqtt_client_disconnect mqtt_client_yield
@@ -21,11 +21,17 @@ foreach(fn IN ITEMS core_kv_get core_kv_set tuya_endpoint_init tuya_endpoint_cer
         core_sw_timer_create core_sw_timer_start core_sw_timer_stop
         core_sw_timer_delete core_sw_timer_is_running iot_ota_busy
         core_workq_init_delayed core_workq_start_delayed core_workq_stop_delayed
-        tuya_mqtt_protocol_data_publish)
+        core_event_subscribe core_event_unsubscribe tuya_mqtt_protocol_data_publish)
     target_link_options(iot_suspend PRIVATE "-Wl,--wrap=${fn}")
 endforeach()
 add_test(NAME iot_suspend COMMAND iot_suspend)
-set_tests_properties(iot_suspend PROPERTIES TIMEOUT 15)
+add_test(NAME iot_transitions COMMAND iot_suspend transitions)
+add_test(NAME iot_subscription_rollback COMMAND iot_suspend subscription-rollback)
+add_test(NAME iot_event_errors COMMAND iot_suspend event-errors)
+add_test(NAME iot_cert_events COMMAND iot_suspend cert-events)
+add_test(NAME iot_lan_resume COMMAND iot_suspend lan-resume)
+set_tests_properties(iot_suspend iot_transitions iot_subscription_rollback iot_event_errors
+    iot_cert_events iot_lan_resume PROPERTIES TIMEOUT 15)
 
 add_executable(lan_suspend lan_suspend.c)
 target_compile_options(lan_suspend PRIVATE -UNDEBUG -Wall)

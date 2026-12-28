@@ -278,7 +278,8 @@ int tuya_iot_suspend(tuya_iot_client_t *client);
 
 /**
  * Resume a suspended client. Drive yield again after restoring the network.
- * TUYA_EVENT_IOT_RESUMED signals service restart. Wait for
+ * TUYA_EVENT_IOT_RESUMED signals that IoT Core is running again. It does
+ * not imply LAN availability or a cloud connection. Wait for
  * TUYA_EVENT_MQTT_CONNECTED before reporting. No new init/start is needed.
  */
 int tuya_iot_resume(tuya_iot_client_t *client);
@@ -288,11 +289,6 @@ int tuya_iot_resume(tuya_iot_client_t *client);
 bool iot_work_begin(void);
 void iot_work_end(void);
 bool iot_suspending(void);
-
-/* Callbacks run synchronously under the event lock. Never wait for jobs here.
- * Return errors to yield and allow repeated calls when a transition retries. */
-int iot_power_subscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb);
-void iot_power_unsubscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb);
 #endif
 
 /**

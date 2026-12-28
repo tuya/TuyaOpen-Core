@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "tuya_iot.h"
+#include "tuya_cert_manager.h"
 #include "tuya_iot_dp.h"
 #include "tuya_mqtt_dispatch.h"
 #include "tuya_device_meta.h"
@@ -17,12 +18,18 @@
 
 static tuya_iot_client_t client;
 static bool online, shared, upgrading, lan_running, pause_on_connect;
+static bool stop_on_disconnect;
 static int connections, disconnections, loops, suspended, resumed, inits, canceled;
 static sem_t parked;
 static bool observe_wait, fail_disconnect, meta_running;
 static int full_syncs;
 static bool dp_running;
+static bool fail_dp_init;
+static TIMER_ID fail_timer;
+static bool cert_test, refresh_running;
+static int refresh_error;
 static int suspend_events, resume_events;
+static int lan_error, lan_attempts, lan_stops;
 static pthread_t driver;
 
 /* Internal callbacks run inline in yield. They precede the application
@@ -47,11 +54,23 @@ static int on_resume(void *data)
 
 int __wrap_core_workq_init_delayed(WORKQ_SERVICE_E service, WORKQUEUE_CB cb, void *data, DELAYED_WORK_HANDLE *out)
 {
+    if (cert_test) {
+        *out = (DELAYED_WORK_HANDLE)&refresh_running;
+        return OPRT_OK;
+    }
+    if (service == WORKQ_HIGHTPRI && fail_dp_init)
+        return OPRT_MALLOC_FAILED;
     *out = (DELAYED_WORK_HANDLE)(service == WORKQ_SYSTEM ? &meta_running : &dp_running);
     return OPRT_OK;
 }
 int __wrap_core_workq_start_delayed(DELAYED_WORK_HANDLE h, TIME_MS interval, LOOP_TYPE type)
 {
+    if (h == (DELAYED_WORK_HANDLE)&refresh_running) {
+        assert(type == LOOP_ONCE);
+        if (refresh_error == OPRT_OK)
+            refresh_running = true;
+        return refresh_error;
+    }
     assert(interval == 5000);
     assert((h == (DELAYED_WORK_HANDLE)&meta_running && type == LOOP_CYCLE) ||
            (h == (DELAYED_WORK_HANDLE)&dp_running && type == LOOP_ONCE));
@@ -60,6 +79,11 @@ int __wrap_core_workq_start_delayed(DELAYED_WORK_HANDLE h, TIME_MS interval, LOO
 }
 int __wrap_core_workq_stop_delayed(DELAYED_WORK_HANDLE h)
 {
+    if (h == (DELAYED_WORK_HANDLE)&refresh_running) {
+        if (refresh_error == OPRT_OK)
+            refresh_running = false;
+        return refresh_error;
+    }
     assert(h == (DELAYED_WORK_HANDLE)&meta_running || h == (DELAYED_WORK_HANDLE)&dp_running);
     *(bool *)h = false;
     return OPRT_OK;
@@ -85,6 +109,10 @@ static void on_event(tuya_iot_client_t *c, tuya_event_msg_t *e)
         break;
     case TUYA_EVENT_MQTT_DISCONNECT:
         disconnections++;
+        if (stop_on_disconnect) {
+            stop_on_disconnect = false;
+            assert(!tuya_iot_stop(c));
+        }
         break;
     case TUYA_EVENT_IOT_SUSPENDED:
         assert(suspend_events == suspended + 1);
@@ -107,15 +135,25 @@ static void on_event(tuya_iot_client_t *c, tuya_event_msg_t *e)
 int __wrap_core_kv_get(const char *k, uint8_t **v, size_t *n) { return OPRT_NOT_FOUND; }
 int __wrap_core_kv_set(const char *k, const uint8_t *v, size_t n) { return OPRT_OK; }
 int __wrap_tuya_endpoint_init(void) { return OPRT_OK; }
+const tuya_endpoint_t *__real_tuya_endpoint_get(void);
+const tuya_endpoint_t *__wrap_tuya_endpoint_get(void)
+{
+    static const tuya_endpoint_t endpoint = {.mqtt.host = "fixture.invalid"};
+    return cert_test ? &endpoint : __real_tuya_endpoint_get();
+}
 int __wrap_tuya_endpoint_cert_get(tuya_endpoint_t *e) { return OPRT_OK; }
 int __wrap_tuya_endpoint_domain_get(tuya_endpoint_t *e) { return OPRT_OK; }
 int __wrap_tuya_cert_manager_init(void) { return OPRT_OK; }
 int __wrap_tuya_tls_init(void) { return OPRT_OK; }
 int __wrap_atop_service_version_update_v41(const char *a, const char *b, const char *c) { return OPRT_OK; }
-int __wrap_tuya_lan_enable(void) { return OPRT_OK; }
+int __wrap_tuya_lan_enable(void)
+{
+    lan_attempts++;
+    return lan_error;
+}
 BOOL_T __wrap_tuya_sock_loop_shared(void) { return shared; }
 BOOL_T __wrap_tuya_sock_loop_is_inited(void) { return lan_running; }
-void __wrap_tuya_sock_loop_disable(void) {}
+void __wrap_tuya_sock_loop_disable(void) { lan_stops++; }
 bool __wrap_iot_ota_busy(void) { return upgrading; }
 void __wrap_core_system_sleep(uint32_t ms) {}
 
@@ -135,11 +173,15 @@ int __wrap_core_sw_timer_create(CORE_TIMER_CB cb, void *arg, TIMER_ID *out)
 }
 int __wrap_core_sw_timer_start(TIMER_ID t, TIME_MS ms, TIMER_TYPE type)
 {
+    if (t == fail_timer)
+        return OPRT_TIMEOUT;
     ((typeof(timers[0]) *)t)->running = true;
     return OPRT_OK;
 }
 int __wrap_core_sw_timer_stop(TIMER_ID t)
 {
+    if (t == fail_timer)
+        return OPRT_TIMEOUT;
     ((typeof(timers[0]) *)t)->running = false;
     return OPRT_OK;
 }
@@ -221,27 +263,265 @@ static void connect_again(void)
     assert(subscriptions == 3);
 }
 
-int main(void)
+int __real_tuya_cert_manager_init(void);
+
+/* Fail just the second registration and check the exact callback removed. */
+static bool fail_resume_subscription;
+static EVENT_SUBSCRIBE_CB pending_suspend;
+static const char *pending_desc;
+
+int __real_core_event_subscribe(const char *, const char *, EVENT_SUBSCRIBE_CB, SUBSCRIBE_TYPE_E);
+int __wrap_core_event_subscribe(const char *name, const char *desc, EVENT_SUBSCRIBE_CB cb, SUBSCRIBE_TYPE_E type)
 {
-    driver = pthread_self();
-    assert(!core_event_init());
-    assert(!sem_init(&parked, 0, 0));
-    assert(tuya_iot_suspend(NULL) == OPRT_INVALID_PARM);
-    assert(tuya_iot_resume(NULL) == OPRT_INVALID_PARM);
-    tuya_iot_config_t cfg = {.uuid = "fixture",
-                             .authkey = "fixture",
-                             .productkey = "sample",
-                             .software_ver = "1.0",
-                             .event_handler = on_event,
-                             .network_check = network_check};
-    assert(!tuya_iot_init(&client, &cfg));
-    assert(!iot_power_subscribe("test", on_suspend, on_resume));
+    if (fail_resume_subscription && !strcmp(name, EVENT_IOT_RESUME)) {
+        assert(pending_suspend && !strcmp(desc, pending_desc));
+        return OPRT_MALLOC_FAILED;
+    }
+    int rt = __real_core_event_subscribe(name, desc, cb, type);
+    if (fail_resume_subscription && !strcmp(name, EVENT_IOT_SUSPEND)) {
+        assert(rt == OPRT_OK && !pending_suspend);
+        pending_suspend = cb;
+        pending_desc = desc;
+    }
+    return rt;
+}
+
+int __real_core_event_unsubscribe(const char *, const char *, EVENT_SUBSCRIBE_CB);
+int __wrap_core_event_unsubscribe(const char *name, const char *desc, EVENT_SUBSCRIBE_CB cb)
+{
+    int rt = __real_core_event_unsubscribe(name, desc, cb);
+    if (fail_resume_subscription && !strcmp(name, EVENT_IOT_SUSPEND)) {
+        assert(rt == OPRT_OK && cb == pending_suspend && !strcmp(desc, pending_desc));
+        pending_suspend = NULL;
+    }
+    return rt;
+}
+
+static void test_subscription_rollback(void)
+{
+    fail_resume_subscription = true;
+    assert(tuya_iot_dp_init() == OPRT_MALLOC_FAILED && !pending_suspend);
+    assert(tuya_device_meta_init() == OPRT_MALLOC_FAILED && !pending_suspend);
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+    assert(tuya_device_timer_init() == OPRT_MALLOC_FAILED && !pending_suspend);
+#endif
+    cert_test = true;
+    assert(__real_tuya_cert_manager_init() == OPRT_MALLOC_FAILED && !pending_suspend);
+    assert(created == 1 && !timers[0].running);
+}
+
+static void test_cert_events(void)
+{
+    cert_test = true;
+    assert(!__real_tuya_cert_manager_init());
+    assert(created == 1 && timers[0].running);
+    tuya_tls_event_cb on_tls_event = tuya_cert_get_tls_event_cb();
+    assert(on_tls_event);
+    on_tls_event(TUYA_TLS_CERT_EXPIRED, "fixture.invalid");
+    assert(refresh_running);
+
+    fail_timer = (TIMER_ID)&timers[0];
+    assert(core_event_publish(EVENT_IOT_SUSPEND, &client) == OPRT_TIMEOUT);
+    assert(timers[0].running && !refresh_running);
+    assert(core_event_publish(EVENT_IOT_RESUME, &client) == OPRT_TIMEOUT);
+    assert(refresh_running);
+
+    refresh_error = OPRT_COM_ERROR;
+    assert(core_event_publish(EVENT_IOT_SUSPEND, &client) == OPRT_TIMEOUT);
+    fail_timer = NULL;
+    assert(core_event_publish(EVENT_IOT_SUSPEND, &client) == OPRT_COM_ERROR);
+    assert(!timers[0].running && refresh_running);
+    refresh_error = OPRT_OK;
+    assert(!core_event_publish(EVENT_IOT_SUSPEND, &client));
+    assert(!timers[0].running && !refresh_running);
+    refresh_error = OPRT_COM_ERROR;
+    assert(core_event_publish(EVENT_IOT_RESUME, &client) == OPRT_COM_ERROR);
+    assert(timers[0].running && !refresh_running);
+    refresh_error = OPRT_OK;
+    assert(!core_event_publish(EVENT_IOT_RESUME, &client));
+    assert(timers[0].running && refresh_running);
+    tuya_cert_manager_deinit();
+}
+
+static int failed_callbacks;
+static int fail_once(void *data)
+{
+    assert(data == &client);
+    failed_callbacks++;
+    return OPRT_COM_ERROR;
+}
+
+static int count_suspend(void *data)
+{
+    suspend_events++;
+    return OPRT_OK;
+}
+
+static void count_completions(tuya_iot_client_t *c, tuya_event_msg_t *e)
+{
+    if (e->id == TUYA_EVENT_IOT_SUSPENDED)
+        suspended++;
+    if (e->id == TUYA_EVENT_IOT_RESUMED)
+        resumed++;
+    if (e->id == TUYA_EVENT_MQTT_CONNECTED)
+        connections++;
+}
+
+static void test_state_transitions(void)
+{
+    online = true;
+    step(); /* network check */
+    step(); /* endpoint loaded, MQTT init still pending */
+    assert(!inits);
+    assert(!tuya_iot_suspend(&client));
+    step();
+    assert(suspended == 1 && !inits);
+    assert(!tuya_iot_resume(&client));
+    step();
+    assert(resumed == 1 && !inits);
+    step();
+    assert(inits == 1 && !connections);
+    connect_again();
+    step();
+
+    /* A failed admission check in yield must restore the MQTT loop. */
+    assert(!tuya_iot_suspend(&client));
+    shared = true;
+    assert(tuya_iot_yield(&client) == OPRT_RESOURCE_NOT_READY);
+    shared = false;
+    step();
+    assert(loops == 1 && !disconnections && suspended == 1);
+
+    /* A synchronous disconnect callback can cancel the current suspension. */
+    stop_on_disconnect = true;
+    assert(!tuya_iot_suspend(&client));
+    step();
+    assert(!stop_on_disconnect && suspended == 1 && suspend_events == 1);
+    assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
+    step();
+    assert(!client.mqctx.is_inited && !tuya_iot_start(&client));
+    assert(!tuya_iot_suspend(&client));
+    assert(!tuya_iot_reset(&client));
     assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
     assert(tuya_iot_resume(&client) == OPRT_RESOURCE_NOT_READY);
-    client.is_activated = true;
-    strcpy(client.activate.devid, "demo");
-    assert(!tuya_iot_start(&client));
+    assert(!iot_suspending() && suspended == 1);
+}
+
+static void test_lan_resume(void)
+{
+    connect_again();
+    assert(!tuya_iot_suspend(&client));
     step();
+    assert(suspended == 1);
+
+    /* A device without LAN must finish resuming even while offline. */
+    assert(!lan_stops);
+    online = false;
+    lan_error = OPRT_SOCK_ERR;
+    int attempts = lan_attempts;
+    assert(!tuya_iot_resume(&client));
+    step();
+    assert(resumed == 1 && resume_events == 1 && !tuya_iot_is_connected());
+    assert(tuya_iot_resume(&client) == OPRT_RESOURCE_NOT_READY);
+    for (int i = 0; i < 10; i++)
+        step();
+#if defined(DISABLE_LAN_AUTO_START) && DISABLE_LAN_AUTO_START
+    assert(attempts == 0 && lan_attempts == 0);
+#else
+    assert(attempts == 2 && lan_attempts == attempts + 1);
+#endif
+
+    /* The usual MQTT connection hook can try LAN again. A persistent
+     * failure neither suppresses MQTT nor creates a second resume event. */
+    connect_again();
+    step();
+    step();
+    assert(connections == 2 && loops == 1 && resumed == 1);
+#if defined(DISABLE_LAN_AUTO_START) && DISABLE_LAN_AUTO_START
+    assert(lan_attempts == 0);
+#else
+    assert(lan_attempts == attempts + 2);
+#endif
+    assert(!tuya_iot_suspend(&client));
+    step();
+    assert(suspended == 2);
+    lan_error = OPRT_OK;
+    assert(!tuya_iot_resume(&client));
+    step();
+    assert(resumed == 2 && resume_events == 2);
+}
+
+static void test_event_errors(void)
+{
+    connect_again();
+    assert(!core_event_publish(EVENT_TIME_SYNC, NULL));
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+    assert(!core_event_publish(EVENT_DEVICE_META_REPORT, NULL));
+    assert(created == 3);
+#endif
+    assert(!tuya_mqtt_client_publish_common(&client.mqctx, "sample", (const uint8_t *)"{}", 2, on_cancel, NULL, 100,
+                                            true));
+    assert(!tuya_iot_suspend(&client));
+    step();
+    assert(suspended == 1 && canceled == 1 && !meta_running);
+
+    /* Metadata succeeds after DP fails. It must not mask the DP error. */
+    fail_dp_init = true;
+    assert(!tuya_iot_resume(&client));
+    assert(tuya_iot_yield(&client) == OPRT_MALLOC_FAILED);
+    assert(!resumed && !dp_running && meta_running && !iot_work_begin());
+
+    /* A second error must not replace the first. The one-time subscriber
+     * must still run and be removed before the next retry. */
+    assert(!core_event_subscribe(EVENT_IOT_RESUME, "fail", fail_once, SUBSCRIBE_TYPE_ONETIME));
+    assert(tuya_iot_yield(&client) == OPRT_MALLOC_FAILED);
+    assert(failed_callbacks == 1 && !resumed);
+    fail_dp_init = false;
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+    fail_timer = (TIMER_ID)&timers[1];
+    assert(tuya_iot_yield(&client) == OPRT_TIMEOUT);
+    assert(!resumed && dp_running);
+    fail_timer = NULL;
+#endif
+    step();
+    assert(resumed == 1 && dp_running && meta_running);
+
+    /* A later successful subscriber must not mask an earlier failure. */
+    assert(!core_event_subscribe(EVENT_IOT_SUSPEND, "fail", fail_once, SUBSCRIBE_TYPE_ONETIME));
+    assert(!core_event_subscribe(EVENT_IOT_SUSPEND, "count", count_suspend, SUBSCRIBE_TYPE_NORMAL));
+    assert(!tuya_iot_suspend(&client));
+    assert(tuya_iot_yield(&client) == OPRT_COM_ERROR);
+    assert(failed_callbacks == 2 && suspended == 1 && suspend_events == 1 && !iot_work_begin());
+    step();
+    assert(suspended == 2 && suspend_events == 2);
+    assert(!core_event_unsubscribe(EVENT_IOT_SUSPEND, "count", count_suspend));
+
+    /* Cancel a partially dispatched suspension. Start must rearm services
+     * that had already paused before the error. */
+    assert(!tuya_iot_resume(&client));
+    step();
+    assert(resumed == 2 && meta_running && dp_running);
+    assert(!tuya_iot_suspend(&client));
+#if defined(ENABLE_DEVICE_TIMER) && ENABLE_DEVICE_TIMER
+    /* The periodic check runs before the independent full sync. */
+    fail_timer = (TIMER_ID)&timers[2];
+    assert(tuya_iot_yield(&client) == OPRT_TIMEOUT);
+    assert(timers[2].running && !timers[1].running);
+    fail_timer = NULL;
+#else
+    assert(!core_event_subscribe(EVENT_IOT_SUSPEND, "fail", fail_once, SUBSCRIBE_TYPE_ONETIME));
+    assert(tuya_iot_yield(&client) == OPRT_COM_ERROR);
+#endif
+    assert(suspended == 2 && !meta_running && !dp_running);
+    assert(!tuya_iot_stop(&client));
+    step();
+    step();
+    assert(!tuya_iot_start(&client));
+    assert(meta_running && dp_running && resumed == 2);
+}
+
+static void test_suspend_resume(void)
+{
     shared = true;
     assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
     shared = false;
@@ -260,7 +540,7 @@ int main(void)
     assert(resumed == 1 && suspended == 1);
     pause_on_connect = true;
     connect_again();
-    assert(!tuya_iot_suspend(&client));
+    assert(!pause_on_connect && !iot_work_begin());
     assert(tuya_iot_resume(&client) == OPRT_RESOURCE_NOT_READY);
     step();
     assert(suspended == 2 && disconnections == 1 && !timers[0].running);
@@ -343,8 +623,56 @@ int main(void)
     assert(suspended == 104);
     assert(!tuya_iot_reset(&client));
     assert(tuya_iot_resume(&client) == OPRT_RESOURCE_NOT_READY);
-    iot_power_unsubscribe("test", on_suspend, on_resume);
+    puts("IoT suspend/resume passed, including 100 reconnect cycles");
+}
+
+int main(int argc, char **argv)
+{
+    driver = pthread_self();
+    assert(!core_event_init());
+    if (argc == 2 && !strcmp(argv[1], "subscription-rollback")) {
+        test_subscription_rollback();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "cert-events")) {
+        test_cert_events();
+        return 0;
+    }
+    assert(!sem_init(&parked, 0, 0));
+    assert(tuya_iot_suspend(NULL) == OPRT_INVALID_PARM);
+    assert(tuya_iot_resume(NULL) == OPRT_INVALID_PARM);
+    tuya_iot_config_t cfg = {.uuid = "fixture",
+                             .authkey = "fixture",
+                             .productkey = "sample",
+                             .software_ver = "1.0",
+                             .event_handler = on_event,
+                             .network_check = network_check};
+    bool event_errors = argc == 2 && !strcmp(argv[1], "event-errors");
+    bool lan_resume = argc == 2 && !strcmp(argv[1], "lan-resume");
+    if (event_errors || lan_resume)
+        cfg.event_handler = count_completions;
+    assert(!tuya_iot_init(&client, &cfg));
+    assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
+    assert(tuya_iot_resume(&client) == OPRT_RESOURCE_NOT_READY);
+    client.is_activated = true;
+    assert(tuya_iot_suspend(&client) == OPRT_RESOURCE_NOT_READY);
+    strcpy(client.activate.devid, "demo");
+    assert(!tuya_iot_start(&client));
+    step();
+    if (event_errors) {
+        test_event_errors();
+    } else {
+        assert(!core_event_subscribe(EVENT_IOT_SUSPEND, "test", on_suspend, SUBSCRIBE_TYPE_NORMAL));
+        assert(!core_event_subscribe(EVENT_IOT_RESUME, "test", on_resume, SUBSCRIBE_TYPE_NORMAL));
+        if (lan_resume)
+            test_lan_resume();
+        else if (argc == 2 && !strcmp(argv[1], "transitions"))
+            test_state_transitions();
+        else
+            test_suspend_resume();
+        assert(!core_event_unsubscribe(EVENT_IOT_SUSPEND, "test", on_suspend));
+        assert(!core_event_unsubscribe(EVENT_IOT_RESUME, "test", on_resume));
+    }
     assert(!tuya_iot_destroy(&client));
     sem_destroy(&parked);
-    puts("IoT suspend/resume passed, including 100 reconnect cycles");
 }

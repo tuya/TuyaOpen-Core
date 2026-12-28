@@ -1,20 +1,28 @@
 # 挂起和恢复 IoT 服务
 
-适用于已经激活、已调用 `tuya_iot_start()`、休眠期间保留 RAM 的设备。两个接口都使用现有的 `tuya_iot_client_t`。应用保留客户端和配置，继续由同一个线程调用 `tuya_iot_yield()`。
+设备已经激活并调用 `tuya_iot_start()` 后，应用可以随时请求暂停 IoT 服务，无需让设备进入休眠。挂起期间保留现有的 `tuya_iot_client_t` 和配置，继续由同一个线程驱动 `tuya_iot_yield()`。是否关闭网络、是否休眠以及何时唤醒由应用决定。
 
 | 阶段 | 应用需要做什么 |
 | --- | --- |
 | 请求挂起 | 先等关键上报的确认回调成功，再调用 `tuya_iot_suspend(&client)`。返回 `OPRT_OK` 后继续调用 `tuya_iot_yield(&client)`。 |
 | 收到 `TUYA_EVENT_IOT_SUSPENDED` | IoT 已断开 MQTT、关闭独占的 LAN 循环，并暂停相关后台定时器。应用可以按平台要求关闭网络和安排休眠。 |
-| 唤醒 | 恢复平台网络功能，调用 `tuya_iot_resume(&client)`，继续驱动 `tuya_iot_yield(&client)`。无需再次调用 init 或 start。 |
-| 收到 `TUYA_EVENT_IOT_RESUMED` | IoT 已恢复运行。网络尚未就绪时，Core 会等待网络恢复。 |
+| 请求恢复 | 如果之前关闭了网络，先恢复平台网络功能。调用 `tuya_iot_resume(&client)`，继续驱动 `tuya_iot_yield(&client)`。无需再次调用 init 或 start。 |
+| 收到 `TUYA_EVENT_IOT_RESUMED` | IoT Core 已恢复运行。这个事件不保证局域网可用或 MQTT 已连接。 |
 | 收到 `TUYA_EVENT_MQTT_CONNECTED` | MQTT 已连上，可以上报。 |
 
 ## 请求、内部事件和完成通知
 
 `tuya_iot_suspend()` 和 `tuya_iot_resume()` 提交异步请求，由 `tuya_iot_yield()` 执行状态切换。请求返回成功仅代表已接受。
 
+如果挂起时 MQTT 尚未初始化，恢复后从原来的启动步骤继续。如果 MQTT 已经初始化，恢复后进入网络重连流程。
+
 切换时，`core_event_publish()` 在调用线程中同步执行 `EVENT_IOT_SUSPEND` 或 `EVENT_IOT_RESUME` 的订阅回调。回调持有该事件的互斥锁，只做本模块的定时器和延迟任务管理。不要在回调中等待后台任务、重复发布同一事件，或修改该事件的订阅。
+
+如果某个订阅回调失败，后续回调仍会执行。`tuya_iot_yield()` 返回第一个错误码，本轮不会向应用发出挂起或恢复完成通知。继续调用 yield 会重新发布该事件，常驻订阅回调需要支持重复执行。发生错误时，部分模块可能已经切换状态。
+
+局域网控制是可选功能。默认情况下，Core 在设备启动或激活、恢复运行时尝试启动 LAN。失败时记录日志，MQTT 连接成功时再尝试，不影响 IoT 恢复通知。应用需要确认 LAN 启动结果时，可以直接检查 `tuya_lan_enable()` 的返回值。
+
+仅使用蜂窝网络的 Cat 1 等产品可以设置 `-DCONFIG_DISABLE_LAN_AUTO_START=ON`，关闭上述自动启动行为。该选项保留 LAN 接口和其他服务使用的共享套接字循环。
 
 应用使用 `TUYA_EVENT_IOT_SUSPENDED` 和 `TUYA_EVENT_IOT_RESUMED` 判断完成。状态机直接在 yield 线程调用应用的 `event_handler`。内部挂起事件发布后，LAN 线程可能还在退出，此时仍需继续调用 yield。
 

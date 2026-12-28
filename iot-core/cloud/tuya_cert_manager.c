@@ -838,7 +838,8 @@ static void __cert_query_tm_cb(TIMER_ID timerID, void *pTimerArg)
 
 void tuya_cert_manager_deinit(void)
 {
-    iot_power_unsubscribe("cert_man", cert_refresh_suspend, cert_refresh_resume);
+    core_event_unsubscribe(EVENT_IOT_SUSPEND, "cert_man", cert_refresh_suspend);
+    core_event_unsubscribe(EVENT_IOT_RESUME, "cert_man", cert_refresh_resume);
     __atomic_store_n(&s_refresh_pending, false, __ATOMIC_RELEASE);
     if (s_tuya_cert_mng.cert_query) {
         core_sw_timer_delete(s_tuya_cert_mng.cert_query);
@@ -913,7 +914,8 @@ OPERATE_RET tuya_cert_manager_init(void)
         goto EXIT;
     }
 
-    TUYA_CALL_ERR_GOTO(iot_power_subscribe("cert_man", cert_refresh_suspend, cert_refresh_resume), EXIT);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_SUSPEND, "cert_man", cert_refresh_suspend, SUBSCRIBE_TYPE_NORMAL), EXIT);
+    TUYA_CALL_ERR_GOTO(core_event_subscribe(EVENT_IOT_RESUME, "cert_man", cert_refresh_resume, SUBSCRIBE_TYPE_NORMAL), EXIT);
     core_event_subscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key, SUBSCRIBE_TYPE_NORMAL);
 
     PR_DEBUG("cert manager init");

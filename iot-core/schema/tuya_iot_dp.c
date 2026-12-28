@@ -20,6 +20,7 @@
 
 #include "dp_schema.h"
 #include "tuya_iot_dp.h"
+#include "core_event.h"
 #include "core_log.h"
 #include "tuya_lan.h"
 #include "core_api.h"
@@ -49,12 +50,21 @@ static int dp_resume(void *data)
 
 int tuya_iot_dp_init(void)
 {
-    return iot_power_subscribe("tuya_iot_dp", dp_suspend, dp_resume);
+    int rt = core_event_subscribe(EVENT_IOT_SUSPEND, "tuya_iot_dp", dp_suspend, SUBSCRIBE_TYPE_NORMAL);
+    if (rt != OPRT_OK) {
+        return rt;
+    }
+    rt = core_event_subscribe(EVENT_IOT_RESUME, "tuya_iot_dp", dp_resume, SUBSCRIBE_TYPE_NORMAL);
+    if (rt != OPRT_OK) {
+        core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_iot_dp", dp_suspend);
+    }
+    return rt;
 }
 
 void tuya_iot_dp_deinit(void)
 {
-    iot_power_unsubscribe("tuya_iot_dp", dp_suspend, dp_resume);
+    core_event_unsubscribe(EVENT_IOT_SUSPEND, "tuya_iot_dp", dp_suspend);
+    core_event_unsubscribe(EVENT_IOT_RESUME, "tuya_iot_dp", dp_resume);
     __atomic_store_n(&s_sync_pending, false, __ATOMIC_RELEASE);
     if (s_tmm_dp_sync) {
         /* A dispatched timer may still reference the persistent handle. */
