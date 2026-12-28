@@ -261,6 +261,17 @@ int tuya_iot_start(tuya_iot_client_t *client);
  */
 int tuya_iot_stop(tuya_iot_client_t *client);
 
+#ifdef TUYA_IOT_INTERNAL
+/* Pair every admitted job with an end, including queue failures. */
+bool iot_work_begin(void);
+void iot_work_end(void);
+bool iot_suspending(void);
+
+/* Callbacks run synchronously under the event lock. Never wait for jobs here. */
+int iot_power_subscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb);
+void iot_power_unsubscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb);
+#endif
+
 /**
  * @brief Reset the Tuya client.
  *

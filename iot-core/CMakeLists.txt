@@ -43,6 +43,7 @@ endif()
 
 add_library(tuya_cloud_service STATIC)
 target_sources(tuya_cloud_service PRIVATE ${_cloud_srcs})
+target_compile_definitions(tuya_cloud_service PRIVATE TUYA_IOT_INTERNAL=1)
 target_include_directories(tuya_cloud_service PUBLIC ${_cloud_incs})
 set(_cloud_deps
     tuyaopen-headers

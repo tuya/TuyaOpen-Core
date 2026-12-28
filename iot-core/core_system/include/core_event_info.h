@@ -36,6 +36,9 @@ event name max length is 16, EVENT_NAME_MAX_LEN is defined in core_event.h
 #define EVENT_LINK_STATUS_CHG   "link.status"   // link status change
 #define EVENT_LINK_TYPE_CHG     "link.type"     // link conn change
 #define EVENT_RESET             "dev.reset"     // device reset
+/* Synchronous IoT service notifications. Payload is the active IoT client. */
+#define EVENT_IOT_SUSPEND       "iot.suspend"
+#define EVENT_IOT_RESUME        "iot.resume"
 #define EVENT_MQTT_CONNECTED    "mqtt.con"      // mqtt connect
 #define EVENT_MQTT_DISCONNECTED "mqtt.disc"     // mqtt disconnect
 #define EVENT_TIME_SYNC         "time.sync"     // time sync

@@ -90,6 +90,64 @@ typedef enum {
 
 static tuya_iot_client_t *s_iot_client_solo;
 
+/* Separate from nextstate: callbacks can request suspend while yield is
+ * still deciding which network state to enter. Only yield closes services. */
+enum iot_power_state {
+    IOT_INACTIVE,
+    IOT_RUNNING,
+    IOT_SUSPEND_PENDING,
+    IOT_SUSPENDED,
+    IOT_RESUME_PENDING,
+};
+static unsigned int s_power;
+static unsigned int s_jobs;
+
+static unsigned int power_state(void)
+{
+    return __atomic_load_n(&s_power, __ATOMIC_SEQ_CST);
+}
+
+bool iot_suspending(void)
+{
+    return power_state() >= IOT_SUSPEND_PENDING;
+}
+
+void iot_work_end(void)
+{
+    __atomic_sub_fetch(&s_jobs, 1, __ATOMIC_SEQ_CST);
+}
+
+bool iot_work_begin(void)
+{
+    /* Increment before checking admission so the owner either observes
+     * this reference or the worker observes the pending suspension. */
+    __atomic_add_fetch(&s_jobs, 1, __ATOMIC_SEQ_CST);
+    if (iot_suspending()) {
+        iot_work_end();
+        return false;
+    }
+    return true;
+}
+
+int iot_power_subscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb)
+{
+    int ret = core_event_subscribe(EVENT_IOT_SUSPEND, name, suspend_cb, SUBSCRIBE_TYPE_NORMAL);
+    if (ret != OPRT_OK) {
+        return ret;
+    }
+    ret = core_event_subscribe(EVENT_IOT_RESUME, name, resume_cb, SUBSCRIBE_TYPE_NORMAL);
+    if (ret != OPRT_OK) {
+        core_event_unsubscribe(EVENT_IOT_SUSPEND, name, suspend_cb);
+    }
+    return ret;
+}
+
+void iot_power_unsubscribe(const char *name, EVENT_SUBSCRIBE_CB suspend_cb, EVENT_SUBSCRIBE_CB resume_cb)
+{
+    core_event_unsubscribe(EVENT_IOT_SUSPEND, name, suspend_cb);
+    core_event_unsubscribe(EVENT_IOT_RESUME, name, resume_cb);
+}
+
 /* -------------------------------------------------------------------------- */
 /*                          Internal utils functions                          */
 /* -------------------------------------------------------------------------- */
