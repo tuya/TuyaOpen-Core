@@ -136,6 +136,7 @@ cleanup:
     cJSON_Delete(event->root_json);
     cJSON_Delete(event->data);
     Free(event);
+    iot_work_end();
 }
 
 static void __mqtt_event_callback(tuya_protocol_event_t *event)
@@ -164,12 +165,16 @@ static void __mqtt_event_callback(tuya_protocol_event_t *event)
     ev_copy->root_json = event->root_json ? cJSON_Duplicate(event->root_json, 1) : NULL;
     ev_copy->data      = event->data      ? cJSON_Duplicate(event->data,      1) : NULL;
 
-    if (core_workq_schedule(WORKQ_SYSTEM, __mqtt_event_workq_callback, ev_copy) != OPRT_OK) {
+    if (iot_work_begin()) {
+        if (core_workq_schedule(WORKQ_SYSTEM, __mqtt_event_workq_callback, ev_copy) == OPRT_OK) {
+            return;
+        }
+        iot_work_end();
         PR_ERR("core_workq_schedule failed");
-        cJSON_Delete(ev_copy->root_json);
-        cJSON_Delete(ev_copy->data);
-        Free(ev_copy);
     }
+    cJSON_Delete(ev_copy->root_json);
+    cJSON_Delete(ev_copy->data);
+    Free(ev_copy);
 }
 
 static int __mqtt_dispatch_init_cb(void *data)
