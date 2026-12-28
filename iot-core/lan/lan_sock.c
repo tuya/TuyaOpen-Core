@@ -40,12 +40,13 @@ typedef struct LAN_SLOOP_S {
     THREAD_HANDLE thread;
     int cnt;
     sloop_sock_t *readers;
-    BOOL_T terminate;
     QUEUE_HANDLE queue;
 } LAN_SLOOP_S, *P_LAN_SLOOP_S;
 #pragma pack()
 
 static P_LAN_SLOOP_S g_sloop = NULL;
+static bool s_external_user;
+static bool s_running;
 #define LAN_QUEUE_NUM 6
 
 #ifndef STACK_SIZE_LAN
@@ -111,7 +112,9 @@ void __ty_sock_loop_deinit(void)
         core_thread_delete(g_sloop->thread);
     }
     core_free(g_sloop);
-    g_sloop = NULL;
+    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_external_user, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sloop, NULL, __ATOMIC_RELEASE);
     PR_DEBUG("deinit sock loop success");
     return;
 }
@@ -193,8 +196,6 @@ void tuya_sock_loop_run(void *data)
     memset(rfds, 0, sizeof(TUYA_FD_SET_T));
     memset(efds, 0, sizeof(TUYA_FD_SET_T));
 
-    // while (tuya_get_sock_loop_terminate() &&
-    // core_thread_get_state(g_sloop->thread) == THREAD_STATE_RUNNING) {
     while (tuya_get_sock_loop_terminate()) {
         memset(&queue_data, 0, sizeof(sloop_sock_t));
         if (core_queue_fetch(g_sloop->queue, &queue_data, 0) == 0) {
@@ -291,6 +292,11 @@ Err:
     return;
 }
 
+BOOL_T tuya_sock_loop_shared(void)
+{
+    return __atomic_load_n(&s_external_user, __ATOMIC_ACQUIRE);
+}
+
 /**
  * @brief Initializes the socket loop for LAN communication.
  *
@@ -305,6 +311,19 @@ Err:
  */
 OPERATE_RET tuya_sock_loop_init(void)
 {
+    if (!iot_work_begin()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    OPERATE_RET rt = tuya_sock_loop_init_lan();
+    if (rt == OPRT_OK) {
+        __atomic_store_n(&s_external_user, true, __ATOMIC_RELEASE);
+    }
+    iot_work_end();
+    return rt;
+}
+
+OPERATE_RET tuya_sock_loop_init_lan(void)
+{
     OPERATE_RET op_ret = OPRT_OK;
     uint8_t idx = 0;
     if (g_sloop) {
@@ -316,7 +335,7 @@ OPERATE_RET tuya_sock_loop_init(void)
         return OPRT_MALLOC_FAILED;
     }
     memset(g_sloop, 0, sizeof(LAN_SLOOP_S));
-    g_sloop->terminate = TRUE;
+    __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
 
     op_ret = core_queue_create_init(&g_sloop->queue, sizeof(sloop_sock_t), LAN_QUEUE_NUM);
     if (OPRT_OK != op_ret) {
@@ -408,11 +427,7 @@ OPERATE_RET tuya_unreg_lan_sock(int sock)
  */
 void tuya_sock_loop_disable(void)
 {
-    if (NULL == g_sloop) {
-        return;
-    }
-
-    g_sloop->terminate = FALSE;
+    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
 }
 
 /**
@@ -421,21 +436,17 @@ void tuya_sock_loop_disable(void)
  * This function returns the termination status of the socket loop.
  *
  * @return The termination status of the socket loop.
- *         - TRUE: The socket loop has terminated.
- *         - FALSE: The socket loop is still running.
+ *         - TRUE: The socket loop should continue.
+ *         - FALSE: The socket loop should exit.
  */
 BOOL_T tuya_get_sock_loop_terminate(void)
 {
-    if (NULL == g_sloop) {
-        return FALSE;
-    }
-
-    return g_sloop->terminate;
+    return __atomic_load_n(&s_running, __ATOMIC_ACQUIRE);
 }
 
 BOOL_T tuya_sock_loop_is_inited(void)
 {
-    return (g_sloop != NULL);
+    return __atomic_load_n(&g_sloop, __ATOMIC_ACQUIRE) != NULL;
 }
 
 /**
@@ -453,7 +464,7 @@ void tuya_dump_lan_sock_reader(void)
     PR_DEBUG("**************lan sock reader info dump begin**************");
     PR_DEBUG("support readers:%d", __ty_sock_get_reader_num());
     PR_DEBUG("sock cnt:%d", g_sloop->cnt);
-    PR_DEBUG("terminate:%d", g_sloop->terminate);
+    PR_DEBUG("terminate:%d", tuya_get_sock_loop_terminate());
     PR_DEBUG("max_sock:%d", g_sloop->max_sock);
     for (idx = 0; idx < __ty_sock_get_reader_num(); idx++) {
         if (g_sloop->readers[idx].read) {

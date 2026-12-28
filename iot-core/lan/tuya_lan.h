@@ -78,6 +78,11 @@ int tuya_lan_exit(void);
  */
 int tuya_lan_disable(void);
 
+#ifdef TUYA_IOT_INTERNAL
+/* Nonblocking. Retry until the LAN worker has closed its readers. */
+int tuya_lan_suspend(void);
+#endif
+
 /**
  * @brief Enable LAN service
  *

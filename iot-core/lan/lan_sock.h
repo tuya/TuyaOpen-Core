@@ -126,6 +126,12 @@ BOOL_T tuya_sock_loop_is_inited(void);
  */
 OPERATE_RET tuya_sock_loop_init(void);
 
+#ifdef TUYA_IOT_INTERNAL
+/* Only an exclusively IoT-owned loop may be suspended. */
+OPERATE_RET tuya_sock_loop_init_lan(void);
+BOOL_T tuya_sock_loop_shared(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

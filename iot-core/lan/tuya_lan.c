@@ -1388,7 +1388,7 @@ int tuya_lan_init(tuya_iot_client_t *iot_client)
     // INIT_LIST_HEAD(&s_lan_mgr->lan_ext_proto);
 
     int op_ret;
-    op_ret = tuya_sock_loop_init();
+    op_ret = tuya_sock_loop_init_lan();
     if (OPRT_OK != op_ret) {
         goto __exit;
     }
@@ -1458,6 +1458,14 @@ int tuya_lan_exit(void)
     PR_DEBUG("lan exit");
 
     return OPRT_OK;
+}
+
+int tuya_lan_suspend(void)
+{
+    /* The worker calls tuya_lan_exit on its own thread, including when
+     * initialization left an empty loop. Keep yield responsive while it exits. */
+    tuya_sock_loop_disable();
+    return tuya_sock_loop_is_inited() ? OPRT_RESOURCE_NOT_READY : OPRT_OK;
 }
 
 /**
