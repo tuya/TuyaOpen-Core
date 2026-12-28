@@ -569,6 +569,30 @@ OPERATE_RET http_iot_dns_get_root_ca(void)
     return op_ret;
 }
 
+static bool s_refresh_pending;
+
+static int cert_suspend(void *data)
+{
+    if (s_tuya_cert_mng.cert_query) {
+        core_sw_timer_stop(s_tuya_cert_mng.cert_query);
+    }
+    if (s_tuya_cert_mng.tm_update_tls_url) {
+        core_workq_stop_delayed(s_tuya_cert_mng.tm_update_tls_url);
+    }
+    return OPRT_OK;
+}
+
+static int cert_resume(void *data)
+{
+    if (s_tuya_cert_mng.cert_query) {
+        core_sw_timer_start(s_tuya_cert_mng.cert_query, CERT_QUERY_INTERVAL, CORE_TIMER_CYCLE);
+    }
+    if (__atomic_load_n(&s_refresh_pending, __ATOMIC_ACQUIRE)) {
+        return core_workq_start_delayed(s_tuya_cert_mng.tm_update_tls_url, 1000, LOOP_ONCE);
+    }
+    return OPRT_OK;
+}
+
 static void __ty_tls_event_cb(tuya_tls_event_t event, void *p_args)
 {
     OPERATE_RET rt    = OPRT_OK;
@@ -585,7 +609,11 @@ static void __ty_tls_event_cb(tuya_tls_event_t event, void *p_args)
                 PR_DEBUG("get root ca err,rt:%d", rt);
             }
         } else if (__ty_is_tuya_public_url(p_url)) {
-            core_workq_start_delayed(s_tuya_cert_mng.tm_update_tls_url, 100, LOOP_ONCE);
+            __atomic_store_n(&s_refresh_pending, true, __ATOMIC_RELEASE);
+            if (iot_work_begin()) {
+                core_workq_start_delayed(s_tuya_cert_mng.tm_update_tls_url, 100, LOOP_ONCE);
+                iot_work_end();
+            }
         } else {
             tuya_iot_get_third_cloud_ca((char *)p_url);
         }
@@ -596,16 +624,24 @@ static void __ty_tls_event_cb(tuya_tls_event_t event, void *p_args)
 static void __update_endpoint_work(void *data)
 {
     tuya_endpoint_update();
+    iot_work_end();
 }
 
 static void __update_tls_url_cb(void *data)
 {
+    if (!iot_work_begin()) {
+        return;
+    }
     if (!tuya_iot_is_connected()) {
         core_workq_start_delayed(s_tuya_cert_mng.tm_update_tls_url, 1000, LOOP_ONCE);
+        iot_work_end();
         return;
     }
     PR_NOTICE("local cert expired. require New CA");
-    core_workq_schedule(WORKQ_SYSTEM, __update_endpoint_work, NULL);
+    __atomic_store_n(&s_refresh_pending, false, __ATOMIC_RELEASE);
+    if (core_workq_schedule(WORKQ_SYSTEM, __update_endpoint_work, NULL) != OPRT_OK) {
+        iot_work_end();
+    }
 }
 
 tuya_tls_event_cb tuya_cert_get_tls_event_cb(void)
@@ -614,7 +650,7 @@ tuya_tls_event_cb tuya_cert_get_tls_event_cb(void)
 }
 
 #if (TUYA_SECURITY_LEVEL >= TUYA_SL_1)
-static void __cert_query_tm_cb(TIMER_ID timerID, void *pTimerArg)
+static void run_cert_query(void)
 {
     OPERATE_RET op_ret = OPRT_OK;
 
@@ -779,8 +815,20 @@ static int __tuya_update_client_key(void *data)
     return rt;
 }
 
+#if (TUYA_SECURITY_LEVEL >= TUYA_SL_1)
+static void __cert_query_tm_cb(TIMER_ID timerID, void *pTimerArg)
+{
+    if (iot_work_begin()) {
+        run_cert_query();
+        iot_work_end();
+    }
+}
+#endif
+
 void tuya_cert_manager_deinit(void)
 {
+    iot_power_unsubscribe("cert_man", cert_suspend, cert_resume);
+    __atomic_store_n(&s_refresh_pending, false, __ATOMIC_RELEASE);
     if (s_tuya_cert_mng.cert_query) {
         core_sw_timer_delete(s_tuya_cert_mng.cert_query);
     }
@@ -854,6 +902,7 @@ OPERATE_RET tuya_cert_manager_init(void)
         goto EXIT;
     }
 
+    TUYA_CALL_ERR_GOTO(iot_power_subscribe("cert_man", cert_suspend, cert_resume), EXIT);
     core_event_subscribe(EVENT_RSC_UPDATE, "cert_man", __tuya_update_client_key, SUBSCRIBE_TYPE_NORMAL);
 
     PR_DEBUG("cert manager init");
