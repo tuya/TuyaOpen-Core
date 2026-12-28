@@ -36,6 +36,12 @@ int tuya_ota_upgrade_status_report(tuya_ota_t *handle, int status);
 int tuya_ota_upgrade_progress_report(tuya_ota_t *handle, int percent);
 
 static tuya_ota_t *s_ota_ctx;
+static bool s_upgrading;
+
+bool iot_ota_busy(void)
+{
+    return __atomic_load_n(&s_upgrading, __ATOMIC_ACQUIRE);
+}
 
 static void file_download_event_cb(http_download_event_id_t id, http_download_event_t *event)
 {
@@ -185,6 +191,8 @@ static void ota_process_thread_func(void *arg)
 
     http_file_download(&download_cfg);
     core_free(cert);
+    __atomic_store_n(&s_upgrading, false, __ATOMIC_RELEASE);
+    iot_work_end();
 }
 
 /**
@@ -221,6 +229,14 @@ int tuya_ota_start(cJSON *upgrade)
         return OPRT_CJSON_GET_ERR;
     }
 
+    if (!iot_work_begin()) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    if (__atomic_exchange_n(&s_upgrading, true, __ATOMIC_ACQ_REL)) {
+        iot_work_end();
+        return OPRT_RESOURCE_NOT_READY;
+    }
+
     ota->channel = type_item->valueint;
     ota->msg.file_size = atol(size_item->valuestring);
     strncpy(ota->msg.fw_url, url_item->valuestring, sizeof(ota->msg.fw_url) - 1);
@@ -235,6 +251,10 @@ int tuya_ota_start(cJSON *upgrade)
     thrd_param.stackDepth = 4086;
     thrd_param.thrdname = "tuya_ota";
     rt = core_thread_create_and_start(&(ota->upgrade_thrd), NULL, NULL, ota_process_thread_func, ota, &thrd_param);
+    if (rt != OPRT_OK) {
+        __atomic_store_n(&s_upgrading, false, __ATOMIC_RELEASE);
+        iot_work_end();
+    }
 
     return rt;
 }

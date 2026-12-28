@@ -115,6 +115,10 @@ int tuya_ota_init(tuya_ota_config_t *config);
  */
 int tuya_ota_start(cJSON *upgrade);
 
+#ifdef TUYA_IOT_INTERNAL
+bool iot_ota_busy(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

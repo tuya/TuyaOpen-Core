@@ -661,11 +661,15 @@ static void check_auto_upgrade_timeout_on(TIMER_ID timer, void *user_data)
 {
     tuya_iot_client_t *client = (tuya_iot_client_t *)user_data;
 
+    if (!iot_work_begin()) {
+        return;
+    }
     if (tuya_mqtt_connected(&client->mqctx)) {
         matop_service_auto_upgrade_info_get(&client->matop, matop_upgrade_info_on, client);
     }
 
     core_sw_timer_start(timer, AUTO_UPGRADE_CHECK_INTERVAL, CORE_TIMER_ONCE);
+    iot_work_end();
 }
 
 static void mqtt_rtc_req_notify_cb(tuya_protocol_event_t *ev)
