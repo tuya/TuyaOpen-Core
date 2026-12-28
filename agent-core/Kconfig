@@ -14,10 +14,12 @@ menu "Configure Tuya AI Service"
     if ENABLE_AI_COMPONENTS
         config ENABLE_AI_MONITOR
             bool "ENABLE_AI_MONITOR: Enable AI monitor (TCP debug service)"
-            default y
+            default n
             help
                 AI protocol debug monitor service: listens on TCP (default port
                 5055) and dumps the AI protocol stream for link troubleshooting.
+                Disabled by default; enable only for local debugging, as the
+                service has no authentication.
 
         rsource "svc_ai_basic/Kconfig"
         # MCP server core (the tool set lives in the application and is gated
