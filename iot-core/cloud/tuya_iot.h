@@ -74,9 +74,13 @@ typedef enum {
     TUYA_EVENT_BINDED_NOTIFY,
     TUYA_EVENT_DIRECT_MQTT_CONNECTED,
     TUYA_EVENT_RTC_REQ,
+    TUYA_EVENT_IOT_SUSPENDED,
+    TUYA_EVENT_IOT_RESUMED,
 } tuya_event_id_t;
 
 #define EVENT_ID2STR(S)                                                                                                                                \
+    ((S) == TUYA_EVENT_IOT_SUSPENDED ? "TUYA_EVENT_IOT_SUSPENDED" :                                                                                    \
+     (S) == TUYA_EVENT_IOT_RESUMED ? "TUYA_EVENT_IOT_RESUMED" :                                                                                        \
     ((S) == TUYA_EVENT_RESET                                                                                                                           \
          ? "TUYA_EVENT_RESET"                                                                                                                          \
          : ((S) == TUYA_EVENT_BIND_START                                                                                                               \
@@ -115,7 +119,7 @@ typedef enum {
                                                                                                              "_RAW"                                    \
                                                                                                            : ((S) == TUYA_EVENT_DIRECT_MQTT_CONNECTED  \
                                                                                                                   ? "TUYA_EVENT_DIRECT_MQTT_CONNECTED" \
-                                                                                                                  : "Unknown"))))))))))))))))
+                                                                                                                  : "Unknown")))))))))))))))))
 // clang-format on
 
 typedef enum {
@@ -260,6 +264,24 @@ int tuya_iot_start(tuya_iot_client_t *client);
  * @return int - OPRT_OK successful or error code.
  */
 int tuya_iot_stop(tuya_iot_client_t *client);
+
+/**
+ * Request suspension of a started, activated device. Finish reports first.
+ * Keep driving yield until TUYA_EVENT_IOT_SUSPENDED. A successful request
+ * alone does not mean that the network can be turned off. Further yield calls
+ * wait for resume, stop or reset. Keep the client and configuration alive.
+ * Returns OPRT_RESOURCE_NOT_READY during provisioning, reset or upgrade,
+ * while BLE is pairing/paired or when another service owns the LAN loop.
+ * Check yield errors as well. Pending QoS 1 callbacks can receive OPRT_COM_ERROR.
+ */
+int tuya_iot_suspend(tuya_iot_client_t *client);
+
+/**
+ * Resume a suspended client. Drive yield again after restoring the network.
+ * TUYA_EVENT_IOT_RESUMED signals service restart. Wait for
+ * TUYA_EVENT_MQTT_CONNECTED before reporting. No new init/start is needed.
+ */
+int tuya_iot_resume(tuya_iot_client_t *client);
 
 #ifdef TUYA_IOT_INTERNAL
 /* Pair every admitted job with an end, including queue failures. */
