@@ -193,7 +193,7 @@ push 采集语义——这些决策属于本示例没有实现的会话状态机
   agent-core 侧会安全失败（错误日志 `http media download not implemented`），
   不会下载任何内容。文本链路（ASR/NLG/表情）不会触发该路径。
 - **AI monitor（TCP 5055）**：core 的 `ai_monitor` 监听本地 5055 端口，输出
-  AI 协议流用于调试（`ENABLE_AI_MONITOR`，默认开启）。端口被占用时 monitor
+  AI 协议流用于调试（`ENABLE_AI_MONITOR`，默认关闭）。端口被占用时 monitor
   自身以降级方式重试（日志 `create server socket failed`），**不会阻塞 AI
   链路**。
 

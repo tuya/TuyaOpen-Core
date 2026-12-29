@@ -234,7 +234,7 @@ interaction are not enabled.
   `http media download not implemented`) and nothing is downloaded. The text
   link (ASR/NLG/emoji) does not trigger this path.
 - **AI monitor (TCP 5055)**: core's `ai_monitor` listens on local port 5055 and
-  outputs the AI protocol stream for debugging (`ENABLE_AI_MONITOR`, on by
+  outputs the AI protocol stream for debugging (`ENABLE_AI_MONITOR`, off by
   default). When the port is in use the monitor itself retries in a degraded
   manner (log `create server socket failed`) and **does not block the AI link**.
 

@@ -41,6 +41,13 @@
 
 #define TLS_URL_LEN (128 + 16)
 
+typedef enum {
+    TLS_STATE_IDLE = 0,
+    TLS_STATE_CONNECTING,
+    TLS_STATE_CONNECTED,
+    TLS_STATE_CLOSING,
+} tuya_tls_state_t;
+
 typedef struct {
     tuya_tls_config_t   config;
     mbedtls_ssl_context ssl_ctx;
@@ -50,10 +57,9 @@ typedef struct {
     mbedtls_pk_context  client_pkey;
     int                 socket_fd;
     int                 overtime_ms;
-    /* True between a successful handshake and disconnect; guards
-     * mbedtls_ssl_get_bytes_avail() against a freed SSL context. */
-    volatile int        is_connected;
-    MUTEX_HANDLE        mutex;
+    tuya_tls_state_t    state;
+    MUTEX_HANDLE        state_mutex; /* Never held across network I/O or callbacks. */
+    MUTEX_HANDLE        write_mutex;
     MUTEX_HANDLE        read_mutex;
 } tuya_mbedtls_context_t;
 
@@ -274,22 +280,6 @@ static OPERATE_RET legacy_mbedtls_cacert_load(mbedtls_x509_crt *chain, char *hos
     return ret;
 }
 
-static void mbedtls_cert_pkey_free(tuya_tls_hander p_tls_handler)
-{
-    tuya_mbedtls_context_t *tls_context = (tuya_mbedtls_context_t *)p_tls_handler;
-    tuya_tls_config_t      *config      = &tls_context->config;
-
-    PR_DEBUG("mbedtls_cert_pkey_free.");
-
-    if (config->ca_cert) {
-        mbedtls_x509_crt_free(&tls_context->cacert);
-    } else if (config->client_cert && config->client_pkey) {
-        mbedtls_x509_crt_free(&tls_context->cacert);
-        mbedtls_x509_crt_free(&tls_context->client_cert);
-        mbedtls_pk_free(&tls_context->client_pkey);
-    }
-}
-
 static OPERATE_RET mbedtls_cert_pkey_parse(tuya_tls_hander p_tls_handler)
 {
     OPERATE_RET             op_ret;
@@ -306,7 +296,6 @@ static OPERATE_RET mbedtls_cert_pkey_parse(tuya_tls_hander p_tls_handler)
     }
 
     mbedtls_x509_crt *p_cert_ctx = &(tls_context->cacert);
-    mbedtls_x509_crt_init(p_cert_ctx);
 
     // parse ca cert
 	if(NULL == config->ca_cert) {
@@ -330,7 +319,6 @@ static OPERATE_RET mbedtls_cert_pkey_parse(tuya_tls_hander p_tls_handler)
     if (config->client_cert && config->client_pkey) {
         PR_DEBUG("Loading the client cert. and key...");
         client_cert = &(tls_context->client_cert);
-        mbedtls_x509_crt_init(client_cert);
         op_ret = mbedtls_x509_crt_parse(client_cert, (const unsigned char *)tls_context->config.client_cert,
                                         tls_context->config.client_cert_size);
         if (op_ret != OPRT_OK) {
@@ -338,7 +326,6 @@ static OPERATE_RET mbedtls_cert_pkey_parse(tuya_tls_hander p_tls_handler)
             return op_ret;
         }
         client_pkey = &(tls_context->client_pkey);
-        mbedtls_pk_init(client_pkey);
         op_ret = mbedtls_pk_parse_key(client_pkey, (const unsigned char *)tls_context->config.client_pkey,
                                       tls_context->config.client_pkey_size, NULL, 0, NULL, 0);
         if (op_ret != 0) {
@@ -458,9 +445,9 @@ tuya_tls_hander *tuya_tls_connect_create(void)
     }
     memset(p_tls_conn, 0, sizeof(tuya_mbedtls_context_t));
 
-    ret = core_mutex_create_init(&p_tls_conn->mutex);
+    ret = core_mutex_create_init(&p_tls_conn->write_mutex);
     if (ret != OPRT_OK) {
-        PR_ERR("mutex create Fail. %d", ret);
+        PR_ERR("write_mutex create Fail. %d", ret);
         goto __err_exit;
     }
 
@@ -470,11 +457,20 @@ tuya_tls_hander *tuya_tls_connect_create(void)
         goto __err_exit;
     }
 
+    ret = core_mutex_create_init(&p_tls_conn->state_mutex);
+    if (ret != OPRT_OK) {
+        PR_ERR("state_mutex create Fail. %d", ret);
+        goto __err_exit;
+    }
+
     return (tuya_tls_hander *)p_tls_conn;
 
 __err_exit:
-    if (p_tls_conn->mutex) {
-        core_mutex_release(p_tls_conn->mutex);
+    if (p_tls_conn->read_mutex) {
+        core_mutex_release(p_tls_conn->read_mutex);
+    }
+    if (p_tls_conn->write_mutex) {
+        core_mutex_release(p_tls_conn->write_mutex);
     }
 
     core_free(p_tls_conn);
@@ -497,7 +493,8 @@ void tuya_tls_connect_destroy(tuya_tls_hander p_tls_hander)
     }
     PR_DEBUG("tuya_tls_connect_destroy.");
     tuya_mbedtls_context_t *tls_context = (tuya_mbedtls_context_t *)p_tls_hander;
-    core_mutex_release(tls_context->mutex);
+    core_mutex_release(tls_context->state_mutex);
+    core_mutex_release(tls_context->write_mutex);
     core_mutex_release(tls_context->read_mutex);
 
     core_free(p_tls_hander);
@@ -534,6 +531,18 @@ tuya_tls_config_t *tuya_tls_config_get(tuya_tls_hander p_tls_handler)
     return &(tls_context->config);
 }
 
+/* The caller owns the handshake or has drained both I/O directions. */
+static void tls_free_contexts(tuya_mbedtls_context_t *ctx)
+{
+    mbedtls_ssl_free(&ctx->ssl_ctx);
+    mbedtls_ssl_config_free(&ctx->conf_ctx);
+
+    /* The SSL config borrows these objects, including CAs loaded by callback. */
+    mbedtls_x509_crt_free(&ctx->cacert);
+    mbedtls_x509_crt_free(&ctx->client_cert);
+    mbedtls_pk_free(&ctx->client_pkey);
+}
+
 /**
  * @brief Establishes a TLS connection with the specified hostname and port
  * number.
@@ -560,6 +569,26 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
         return OPRT_INVALID_PARM;
     }
 
+    op_ret = core_mutex_lock(tls_context->state_mutex);
+    if (op_ret != OPRT_OK) {
+        return op_ret;
+    }
+    if (tls_context->state != TLS_STATE_IDLE) {
+        core_mutex_unlock(tls_context->state_mutex);
+        PR_ERR("TLS context already initialized");
+        return OPRT_INIT_MORE_THAN_ONCE;
+    }
+
+    mbedtls_ssl_context *p_ssl_ctx  = &tls_context->ssl_ctx;
+    mbedtls_ssl_config  *p_conf_ctx = &tls_context->conf_ctx;
+    mbedtls_ssl_init(p_ssl_ctx);
+    mbedtls_ssl_config_init(p_conf_ctx);
+    mbedtls_x509_crt_init(&tls_context->cacert);
+    mbedtls_x509_crt_init(&tls_context->client_cert);
+    mbedtls_pk_init(&tls_context->client_pkey);
+    tls_context->state = TLS_STATE_CONNECTING;
+    core_mutex_unlock(tls_context->state_mutex);
+
     tls_context->config.hostname = hostname;
     tls_context->config.port     = port_num;
     tls_context->config.timeout  = timeout_ms;
@@ -575,12 +604,6 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
 #endif
     PR_DEBUG("TUYA_TLS Begin Connect %s:%d", (hostname ? hostname : ""), port_num);
 
-    mbedtls_ssl_context *p_ssl_ctx  = &(tls_context->ssl_ctx);
-    mbedtls_ssl_config  *p_conf_ctx = &(tls_context->conf_ctx);
-
-    mbedtls_ssl_init(p_ssl_ctx);
-    mbedtls_ssl_config_init(p_conf_ctx);
-
     mbedtls_ssl_conf_dbg(p_conf_ctx, __tuya_tls_log, NULL);
     mbedtls_ssl_conf_rng(p_conf_ctx, __tuya_tls_random, NULL);
 
@@ -593,7 +616,7 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
                                          MBEDTLS_SSL_PRESET_DEFAULT);
     if (op_ret != 0) {
         PR_ERR("mbedtls_ssl_config_defaults Fail. %x %d", op_ret, op_ret);
-        goto tuya_tls_connect_EXIT;
+        goto exit;
     }
 
 #if defined(MBEDTLS_SSL_MAX_FRAGMENT_LENGTH)
@@ -618,15 +641,13 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
         op_ret = mbedtls_cert_pkey_parse(p_tls_handler);
         if (op_ret != 0) {
             PR_ERR("mbedtls_cert_parse_process Fail. 0x%x %d", -op_ret, op_ret);
-            mbedtls_cert_pkey_free(p_tls_handler);
-            return op_ret;
+            goto exit;
         }
         if (hostname) {
             op_ret = mbedtls_ssl_set_hostname(p_ssl_ctx, hostname);
             if (op_ret != 0) {
                 PR_ERR("mbedtls_ssl_set_hostname Fail. 0x%x", -op_ret);
-                mbedtls_cert_pkey_free(p_tls_handler);
-                return op_ret;
+                goto exit;
             }
         }
         mbedtls_ssl_conf_ciphersuites(p_conf_ctx, tuya_tls_ciphersuite_list);
@@ -635,10 +656,7 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
     op_ret = mbedtls_ssl_setup(p_ssl_ctx, p_conf_ctx);
     if (op_ret != 0) {
         PR_ERR("mbedtls_ssl_setup Fail. 0x%x", op_ret);
-        if (tls_context->config.mode != TUYA_TLS_PSK_MODE) {
-            mbedtls_cert_pkey_free(p_tls_handler);
-        }
-        goto tuya_tls_connect_EXIT;
+        goto exit;
     }
 
     /* BIO default config */
@@ -673,18 +691,18 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
     }
 
     if (tls_context->config.mode != TUYA_TLS_PSK_MODE) {
-        mbedtls_cert_pkey_free(p_tls_handler);
-
         uint32_t handshake_flags = 0;
-        /* In real life, we probably want to bail out when ret != 0 */
         if ((handshake_flags = mbedtls_ssl_get_verify_result(p_ssl_ctx)) != 0) {
             PR_ERR("mbedtls_ssl_get_verify_result failed, flag %d", handshake_flags);
-            goto tuya_tls_connect_EXIT;
+            if (op_ret == OPRT_OK) {
+                op_ret = MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+            }
+            goto exit;
         }
     }
 
     if (op_ret != OPRT_OK) {
-        goto tuya_tls_connect_EXIT;
+        goto exit;
     }
 
     PR_DEBUG("handshake finish for %s. set send/recv to user set", (hostname ? hostname : ""));
@@ -692,18 +710,37 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
         mbedtls_ssl_set_bio(p_ssl_ctx, tls_context->config.user_data, tls_context->config.f_send,
                             tls_context->config.f_recv, NULL);
     }
-    __atomic_store_n(&tls_context->is_connected, 1, __ATOMIC_RELEASE);
-
     PR_DEBUG("TUYA_TLS Success Connect %s:%d Suit:%s", (hostname ? hostname : ""), port_num,
              mbedtls_ssl_get_ciphersuite(p_ssl_ctx));
 
-    return OPRT_OK;
+    op_ret = core_mutex_lock(tls_context->state_mutex);
+    if (op_ret != OPRT_OK) {
+        goto exit;
+    }
+    tls_context->state = TLS_STATE_CONNECTED;
+    return core_mutex_unlock(tls_context->state_mutex);
 
-tuya_tls_connect_EXIT:
-
-    PR_ERR("TUYA_TLS faild Connect %s:%d", (hostname ? hostname : ""), port_num);
-
+exit:
+    PR_ERR("TUYA_TLS Connect failed %s:%d", (hostname ? hostname : ""), port_num);
+    /* CONNECTING excludes all other users until cleanup is complete. */
+    tls_free_contexts(tls_context);
+    if (core_mutex_lock(tls_context->state_mutex) == OPRT_OK) {
+        tls_context->state = TLS_STATE_IDLE;
+        core_mutex_unlock(tls_context->state_mutex);
+    }
     return op_ret;
+}
+
+/* Check after taking the direction lock, including after waiting behind a close. */
+static OPERATE_RET tls_check_connected(tuya_mbedtls_context_t *ctx)
+{
+    OPERATE_RET ret = core_mutex_lock(ctx->state_mutex);
+    if (ret != OPRT_OK) {
+        return ret;
+    }
+    bool connected = ctx->state == TLS_STATE_CONNECTED;
+    ret = core_mutex_unlock(ctx->state_mutex);
+    return connected ? ret : OPRT_LINK_CORE_TLS_CONNECTION_ERROR;
 }
 
 /**
@@ -730,13 +767,18 @@ int tuya_tls_write(tuya_tls_hander tls_handler, uint8_t *buf, uint32_t len)
     size_t                  written_len = 0;
 
     OPERATE_RET mu_ret = OPRT_OK;
-    mu_ret             = core_mutex_lock(tls_context->mutex);
+    mu_ret             = core_mutex_lock(tls_context->write_mutex);
     if (OPRT_OK != mu_ret) {
-        PR_ERR("tuya_hal_mutex_lock err %d", mu_ret);
+        PR_ERR("write_mutex lock err %d", mu_ret);
         return mu_ret;
     }
 
     while (written_len < len) {
+        /* Let disconnect stop a writer retrying WANT_READ or WANT_WRITE. */
+        ret = tls_check_connected(tls_context);
+        if (ret != OPRT_OK) {
+            break;
+        }
         ret = mbedtls_ssl_write(&(tls_context->ssl_ctx), (buf + written_len), (len - written_len));
         if (ret > 0) {
             written_len += ret;
@@ -747,22 +789,15 @@ int tuya_tls_write(tuya_tls_hander tls_handler, uint8_t *buf, uint32_t len)
             continue;
         }
 
-        // PR_ERR("mbedtls_ssl_write returned %d errno %d", ret,
-        // core_net_get_errno());
-        mu_ret = core_mutex_unlock(tls_context->mutex);
-        if (OPRT_OK != mu_ret) {
-            PR_ERR("core_mutex_lock err %d", mu_ret);
-            return mu_ret;
-        }
-        return ret;
+        break;
     }
 
-    mu_ret = core_mutex_unlock(tls_context->mutex);
+    mu_ret = core_mutex_unlock(tls_context->write_mutex);
     if (OPRT_OK != mu_ret) {
-        PR_ERR("core_mutex_lock err %d", mu_ret);
+        PR_ERR("write_mutex unlock err %d", mu_ret);
         return mu_ret;
     }
-    return written_len;
+    return written_len == len ? (int)written_len : ret;
 }
 
 /**
@@ -787,11 +822,20 @@ int tuya_tls_read(tuya_tls_hander tls_handler, uint8_t *buf, uint32_t len)
 
     tuya_mbedtls_context_t *tls_context = (tuya_mbedtls_context_t *)tls_handler;
     uint64_t t0 = core_system_get_millisecond();
-    core_mutex_lock(tls_context->read_mutex);
+    OPERATE_RET ret = core_mutex_lock(tls_context->read_mutex);
+    if (ret != OPRT_OK) {
+        return ret;
+    }
     uint64_t t1 = core_system_get_millisecond();
-    int value = mbedtls_ssl_read(&(tls_context->ssl_ctx), buf, len);
+    int value = tls_check_connected(tls_context);
+    if (value == OPRT_OK) {
+        value = mbedtls_ssl_read(&tls_context->ssl_ctx, buf, len);
+    }
     uint64_t t2 = core_system_get_millisecond();
-    core_mutex_unlock(tls_context->read_mutex);
+    ret = core_mutex_unlock(tls_context->read_mutex);
+    if (ret != OPRT_OK) {
+        return ret;
+    }
 
     /* Locates a slow reader: mutex wait means another thread (or a stuck
      * previous read) holds the TLS context; ssl_read itself covers BIO
@@ -806,6 +850,27 @@ int tuya_tls_read(tuya_tls_hander tls_handler, uint8_t *buf, uint32_t len)
     return value;
 }
 
+/* Wait for active reads before taking the state lock, never the reverse. */
+static OPERATE_RET tls_lock_read_and_state(tuya_mbedtls_context_t *ctx)
+{
+    OPERATE_RET ret = core_mutex_lock(ctx->read_mutex);
+    if (ret != OPRT_OK) {
+        return ret;
+    }
+    ret = core_mutex_lock(ctx->state_mutex);
+    if (ret != OPRT_OK) {
+        core_mutex_unlock(ctx->read_mutex);
+    }
+    return ret;
+}
+
+static OPERATE_RET tls_unlock_read_and_state(tuya_mbedtls_context_t *ctx)
+{
+    OPERATE_RET state_ret = core_mutex_unlock(ctx->state_mutex);
+    OPERATE_RET read_ret = core_mutex_unlock(ctx->read_mutex);
+    return state_ret != OPRT_OK ? state_ret : read_ret;
+}
+
 int tuya_tls_get_pending(tuya_tls_hander tls_handler)
 {
     if (tls_handler == NULL) {
@@ -815,20 +880,23 @@ int tuya_tls_get_pending(tuya_tls_hander tls_handler)
     tuya_mbedtls_context_t *tls_context = (tuya_mbedtls_context_t *)tls_handler;
     int pending = 0;
 
-    /* ssl_read also takes this lock; it serializes against disconnect's
-     * mbedtls_ssl_free. Re-check is_connected inside the lock because
-     * disconnect clears it just before acquiring the same lock. */
-    core_mutex_lock(tls_context->read_mutex);
-    if (__atomic_load_n(&tls_context->is_connected, __ATOMIC_ACQUIRE)) {
+    if (tls_lock_read_and_state(tls_context) != OPRT_OK) {
+        return 0;
+    }
+    if (tls_context->state == TLS_STATE_CONNECTED) {
         pending = mbedtls_ssl_get_bytes_avail(&(tls_context->ssl_ctx));
     }
-    core_mutex_unlock(tls_context->read_mutex);
+    tls_unlock_read_and_state(tls_context);
 
     return pending;
 }
 
 /**
- * @brief generated random
+ * @brief Wait for active I/O before releasing a completed connection.
+ *
+ * A handshake owns its contexts until it succeeds or rolls back. A caller
+ * racing with connect must wait for it to return and retry disconnect.
+ * Do not call disconnect from the same handle's send or receive callback.
  *
  * @param[in] tls_handler refer to tuya_tls_hander
  *
@@ -847,24 +915,38 @@ OPERATE_RET tuya_tls_disconnect(tuya_tls_hander tls_handler)
     }
 
     tuya_mbedtls_context_t *tls_context = (tuya_mbedtls_context_t *)tls_handler;
-    __atomic_store_n(&tls_context->is_connected, 0, __ATOMIC_RELEASE);
-    // wait for tls read quit,then free tls memory
-    mu_ret = core_mutex_lock(tls_context->read_mutex);
-    if (OPRT_OK != mu_ret) {
-        PR_ERR("read_mutex lock err %d", mu_ret);
+    /* Stop admitting I/O before waiting for either direction to drain. */
+    mu_ret = core_mutex_lock(tls_context->state_mutex);
+    if (mu_ret != OPRT_OK) {
+        return mu_ret;
+    }
+    if (tls_context->state == TLS_STATE_IDLE) {
+        return core_mutex_unlock(tls_context->state_mutex);
+    }
+    if (tls_context->state == TLS_STATE_CONNECTING) {
+        core_mutex_unlock(tls_context->state_mutex);
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    tls_context->state = TLS_STATE_CLOSING;
+    mu_ret = core_mutex_unlock(tls_context->state_mutex);
+    if (mu_ret != OPRT_OK) {
+        return mu_ret;
     }
 
-    mbedtls_ssl_context *p_ssl_ctx  = &(tls_context->ssl_ctx);
-    mbedtls_ssl_config  *p_conf_ctx = &(tls_context->conf_ctx);
-
-    mbedtls_ssl_free(p_ssl_ctx);
-    mbedtls_ssl_config_free(p_conf_ctx);
-
-    mu_ret = core_mutex_unlock(tls_context->read_mutex);
-    if (OPRT_OK != mu_ret) {
-        PR_ERR("read_mutex unlock err %d", mu_ret);
+    /* Only teardown needs all three locks. Always take write, read, then state. */
+    mu_ret = core_mutex_lock(tls_context->write_mutex);
+    if (mu_ret != OPRT_OK) {
+        return mu_ret;
     }
-
-    PR_DEBUG("TUYA_TLS Disconnect Success");
-    return OPRT_OK;
+    mu_ret = tls_lock_read_and_state(tls_context);
+    if (mu_ret == OPRT_OK) {
+        /* Another disconnect may have completed while we waited. */
+        if (tls_context->state == TLS_STATE_CLOSING) {
+            tls_free_contexts(tls_context);
+            tls_context->state = TLS_STATE_IDLE;
+        }
+        mu_ret = tls_unlock_read_and_state(tls_context);
+    }
+    OPERATE_RET write_ret = core_mutex_unlock(tls_context->write_mutex);
+    return mu_ret != OPRT_OK ? mu_ret : write_ret;
 }
