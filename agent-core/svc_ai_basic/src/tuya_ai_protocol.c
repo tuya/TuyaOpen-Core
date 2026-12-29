@@ -1316,21 +1316,22 @@ AI_ATTRIBUTE_T* tuya_ai_create_attribute(AI_ATTR_TYPE type, AI_ATTR_PT payload_t
     attr->type = type;
     attr->payload_type = payload_type;
     attr->length = len;
+    /* Integer values may come from unaligned fields in packed structures. */
     switch (payload_type) {
     case ATTR_PT_U8:
         attr->value.u8 = *(UCHAR_T *)value;
         AI_PROTO_D("add value:%d", attr->value.u8);
         break;
     case ATTR_PT_U16:
-        attr->value.u16 = *(USHORT_T *)value;
+        memcpy(&attr->value.u16, value, SIZEOF(attr->value.u16));
         AI_PROTO_D("add value:%d", attr->value.u16);
         break;
     case ATTR_PT_U32:
-        attr->value.u32 = *(UINT_T *)value;
+        memcpy(&attr->value.u32, value, SIZEOF(attr->value.u32));
         AI_PROTO_D("add value:%ld", attr->value.u32);
         break;
     case ATTR_PT_U64:
-        attr->value.u64 = *(UINT64_T *)value;
+        memcpy(&attr->value.u64, value, SIZEOF(attr->value.u64));
         AI_PROTO_D("add value:%llu", attr->value.u64);
         break;
     case ATTR_PT_BYTES:
