@@ -57,8 +57,6 @@ typedef struct {
 } AI_BASIC_BIZ_MONITOR_T;
 
 typedef struct {
-    THREAD_HANDLE           thread;
-    BOOL_T                  terminate;
     MUTEX_HANDLE            mutex;
     AI_SESSION_T            session[AI_SESSION_MAX_NUM];
     AI_BIZ_RECV_CB          cb;
@@ -448,29 +446,14 @@ OPERATE_RET tuya_ai_send_biz_pkt_custom(USHORT_T id, AI_BIZ_ATTR_INFO_T *attr, A
     return rt;
 }
 
-STATIC VOID __ai_biz_thread_exit()
-{
-    if (ai_basic_biz) {
-        if (ai_basic_biz->thread) {
-            core_thread_delete(ai_basic_biz->thread);
-            ai_basic_biz->thread = NULL;
-        }
-        if (ai_basic_biz->mutex) {
-            core_mutex_release(ai_basic_biz->mutex);
-            ai_basic_biz->mutex = NULL;
-        }
-        OS_FREE(ai_basic_biz);
-        ai_basic_biz = NULL;
-    }
-}
-
 STATIC VOID __ai_biz_thread_cb(PVOID_T args)
 {
     OPERATE_RET rt  = OPRT_OK;
     UINT_T      idx = 0, sidx = 0, kdx = 0;
-    while (!ai_basic_biz->terminate && core_thread_get_state(ai_basic_biz->thread) == THREAD_STATE_RUNNING) {
+    UINT_T delay_ms = 0;
+    while (!ai_worker_wait_stop(AI_WORKER_BIZ, delay_ms)) {
         if (!tuya_ai_client_is_ready()) {
-            core_system_sleep(200);
+            delay_ms = 200;
             continue;
         }
         core_mutex_lock(ai_basic_biz->mutex);
@@ -509,9 +492,8 @@ STATIC VOID __ai_biz_thread_cb(PVOID_T args)
             }
         }
         core_mutex_unlock(ai_basic_biz->mutex);
-        core_system_sleep(AI_BIZ_TASK_DELAY);
+        delay_ms = AI_BIZ_TASK_DELAY;
     }
-    __ai_biz_thread_exit();
     PR_NOTICE("ai biz thread exit");
     return;
 }
@@ -535,15 +517,12 @@ STATIC BOOL_T __ai_biz_need_send_task(VOID)
 STATIC OPERATE_RET __ai_biz_create_task(VOID)
 {
     OPERATE_RET rt = OPRT_OK;
-    if (ai_basic_biz->thread) {
-        return rt;
-    }
     THREAD_CFG_T thrd_param = {0};
     thrd_param.priority     = THREAD_PRIO_1;
     thrd_param.thrdname     = "ai_biz_thread";
     thrd_param.stackDepth   = 4096;
 
-    rt = core_thread_create_and_start(&ai_basic_biz->thread, NULL, NULL, __ai_biz_thread_cb, NULL, &thrd_param);
+    rt = ai_worker_start(AI_WORKER_BIZ, __ai_biz_thread_cb, &thrd_param);
     if (OPRT_OK != rt) {
         PR_ERR("ai biz thread create err, rt:%d", rt);
     }
@@ -1368,7 +1347,8 @@ STATIC OPERATE_RET __ai_clt_run_evt(VOID *data)
     return rt;
 
 EXIT:
-    tuya_ai_biz_deinit();
+    OS_FREE(ai_basic_biz);
+    ai_basic_biz = NULL;
     return rt;
 }
 
@@ -1389,19 +1369,14 @@ OPERATE_RET tuya_ai_biz_init(VOID)
 
 VOID tuya_ai_biz_deinit(VOID)
 {
+    /* Subscriptions precede the first RUN event and its lazy allocation. */
+    ty_unsubscribe_event(EVENT_AI_CLIENT_RUN, "ai.biz", __ai_clt_run_evt);
+    ty_unsubscribe_event(EVENT_AI_CLIENT_CLOSE, "ai.biz", __ai_clt_close_evt);
     if (ai_basic_biz) {
-        if (ai_basic_biz->thread) {
-            ai_basic_biz->terminate = TRUE;
-        } else {
-            if (ai_basic_biz->mutex) {
-                core_mutex_release(ai_basic_biz->mutex);
-                ai_basic_biz->mutex = NULL;
-            }
-            OS_FREE(ai_basic_biz);
-            ai_basic_biz = NULL;
-        }
-        ty_unsubscribe_event(EVENT_AI_CLIENT_RUN, "ai.biz", __ai_clt_run_evt);
-        ty_unsubscribe_event(EVENT_AI_CLIENT_CLOSE, "ai.biz", __ai_clt_close_evt);
+        ai_worker_stop(AI_WORKER_BIZ);
+        core_mutex_release(ai_basic_biz->mutex);
+        OS_FREE(ai_basic_biz);
+        ai_basic_biz = NULL;
         PR_DEBUG("ai biz deinit");
     }
 }

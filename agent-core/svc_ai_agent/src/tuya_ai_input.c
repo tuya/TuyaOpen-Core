@@ -30,6 +30,7 @@
 #include "tuya_ai_biz.h"
 #include "base_event.h"
 #include "tuya_ai_internal.h"
+#include "tuya_ai_private.h"
 #include "tuya_ai_input.h"
 #include "core_queue.h"
 #include "core_sw_timer.h"
@@ -56,10 +57,8 @@ typedef struct {
 } AI_INPUT_SESSION_CTX_T;
 
 typedef struct {
-    THREAD_HANDLE thread;
     MUTEX_HANDLE mutex;
     CHAR_T *input_buf;
-    BOOL_T terminate;
     BOOL_T mute_audio;
     AI_INPUT_SESSION_CTX_T *sctx[AI_SESSION_MAX_NUM];
 } AI_INPUT_CTX_T;
@@ -373,15 +372,7 @@ VOID tuya_ai_input_stop_s(CHAR_T *scode)
 
 VOID tuya_ai_input_deinit(VOID)
 {
-    ai_input_ctx.terminate = TRUE;
-}
-
-STATIC VOID __ai_input_free(VOID)
-{
-    if (ai_input_ctx.thread) {
-        core_thread_delete(ai_input_ctx.thread);
-        ai_input_ctx.thread = NULL;
-    }
+    ai_worker_stop(AI_WORKER_INPUT);
     if (ai_input_ctx.input_buf) {
         Free(ai_input_ctx.input_buf);
         ai_input_ctx.input_buf = NULL;
@@ -399,10 +390,11 @@ STATIC VOID __ai_input_thread(VOID* arg)
 {
     OPERATE_RET rt = OPRT_OK;
     UINT_T idx = 0;
+    UINT_T delay_ms = 0;
     AI_INPUT_STATE_E queue_state = AI_INPUT_IDLE, new_state = AI_INPUT_IDLE;
     AI_RINGBUF_HEAD_T head = {0};
 
-    while (!ai_input_ctx.terminate && core_thread_get_state(ai_input_ctx.thread) == THREAD_STATE_RUNNING) {
+    while (!ai_worker_wait_stop(AI_WORKER_INPUT, delay_ms)) {
         for (idx = 0; idx < AI_SESSION_MAX_NUM; idx++) {
             BOOL_T need_unlock = TRUE;
             core_mutex_lock(ai_input_ctx.mutex);
@@ -516,9 +508,8 @@ STATIC VOID __ai_input_thread(VOID* arg)
                 core_mutex_unlock(ai_input_ctx.mutex);
             }
         }
-        core_system_sleep(AI_INPUT_TASK_DELAY);
+        delay_ms = AI_INPUT_TASK_DELAY;
     }
-    __ai_input_free();
 }
 
 OPERATE_RET tuya_ai_input_init(VOID)
@@ -536,7 +527,7 @@ OPERATE_RET tuya_ai_input_init(VOID)
     thrd_param.priority = THREAD_PRIO_1;
     thrd_param.thrdname = "ai_agent_input";
     thrd_param.stackDepth = AI_INPUT_STACK_SIZE;
-    rt = core_thread_create_and_start(&ai_input_ctx.thread, NULL, NULL, __ai_input_thread, NULL, &thrd_param);
+    rt = ai_worker_start(AI_WORKER_INPUT, __ai_input_thread, &thrd_param);
     if (OPRT_OK != rt) {
         PR_ERR("ai inpput thread create err, rt:%d", rt);
         goto EXIT;
@@ -545,7 +536,7 @@ OPERATE_RET tuya_ai_input_init(VOID)
     return rt;
 
 EXIT:
-    __ai_input_free();
+    tuya_ai_input_deinit();
     return rt;
 }
 

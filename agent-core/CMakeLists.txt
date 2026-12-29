@@ -43,7 +43,7 @@ endif()
 
 add_library(tuya_ai_service STATIC)
 target_sources(tuya_ai_service PRIVATE ${_ai_srcs})
-target_include_directories(tuya_ai_service PUBLIC ${_ai_incs})
+target_include_directories(tuya_ai_service PUBLIC ${_ai_incs} PRIVATE svc_ai_basic/src)
 target_link_libraries(tuya_ai_service PRIVATE
     tuyaopen-headers
     libcjson

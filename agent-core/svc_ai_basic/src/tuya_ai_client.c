@@ -93,7 +93,6 @@ typedef enum {
 typedef struct {
     UINT_T               reconn_cnt;
     AI_RECONN_TIME_T     reconn[AI_RECONN_TIME_NUM];
-    THREAD_HANDLE        thread;
     TIMER_ID             tid;
     AI_CLIENT_STATE_E    state;
     UINT_T               heartbeat_interval;
@@ -101,7 +100,7 @@ typedef struct {
     TIMER_ID             alive_timeout_timer;
     BYTE_T               heartbeat_lost_cnt;
     AI_BASIC_DATA_HANDLE cb;
-    BOOL_T               terminate;
+    UINT_T               read_retries;
     TIME_T               start_time;
     BOOL_T               idle_check_enable;
     TIMER_ID             idle_check_timer;
@@ -198,29 +197,28 @@ STATIC OPERATE_RET __ai_conn_close(VOID)
     return rt;
 }
 
-STATIC VOID __ai_client_handle_err(OPERATE_RET rt)
+STATIC UINT_T __ai_client_handle_err(OPERATE_RET rt)
 {
     if (ai_basic_client->state == AI_STATE_SETUP) {
         UINT_T sleep_random = 0;
         UINT_T size = AI_RECONN_TIME_NUM - 1;
         sleep_random = __ai_get_random_value(ai_basic_client->reconn[ai_basic_client->reconn_cnt].min, ai_basic_client->reconn[ai_basic_client->reconn_cnt].max);
         PR_NOTICE("connect to cloud failed, sleep %d s", sleep_random);
-        core_system_sleep(sleep_random * 1000);
         if (ai_basic_client->reconn_cnt >= size) {
             ai_basic_client->reconn_cnt = size;
         } else {
             ai_basic_client->reconn_cnt++;
         }
+        return sleep_random * 1000;
     } else if ((ai_basic_client->state == AI_STATE_CONNECT) || (ai_basic_client->state == AI_STATE_CLIENT_HELLO) ||
                (ai_basic_client->state == AI_STATE_AUTH_REQ) || (ai_basic_client->state == AI_STATE_AUTH_RESP)) {
-        core_system_sleep(1000);
         __ai_client_set_state(AI_STATE_SETUP);
     } else if (ai_basic_client->state == AI_STATE_RUNNING) {
         PR_NOTICE("ai client running error %d, reconnect %d", rt, core_net_get_errno());
         __ai_conn_close();
-    } else {
-        core_system_sleep(1000);
+        return 0;
     }
+    return 1000;
 }
 
 STATIC VOID __ai_stop_alive_time()
@@ -339,30 +337,29 @@ STATIC VOID __ai_idle_check(TIMER_ID timer_id, VOID_T *data)
     return;
 }
 
-STATIC OPERATE_RET __ai_running(VOID)
+STATIC OPERATE_RET __ai_running(UINT_T *delay_ms)
 {
     OPERATE_RET   rt     = OPRT_OK;
     CHAR_T       *de_buf = NULL;
     UINT_T        de_len = 0;
     AI_FRAG_FLAG  frag   = AI_PACKET_NO_FRAG;
-    STATIC UINT_T cnt    = 0;
 
     rt = tuya_ai_basic_pkt_read(&de_buf, &de_len, &frag);
     if (OPRT_RESOURCE_NOT_READY == rt) {
         return OPRT_OK;
     } else if ((OPRT_OK != rt) || (de_buf == NULL)) {
-        if ((rt == -1) && (cnt <= 3)) {
+        if ((rt == -1) && (ai_basic_client->read_retries <= 3)) {
             if (tuya_svc_netmgr_get_status() == NETWORK_STATUS_MQTT) {
-                cnt++;
-                core_system_sleep(1000);
+                ai_basic_client->read_retries++;
+                *delay_ms = 1000;
                 return OPRT_OK;
             }
         }
-        cnt = 0;
+        ai_basic_client->read_retries = 0;
         AI_PROTO_D("recv and parse data failed, rt:%d", rt);
         return rt;
     }
-    cnt = 0;
+    ai_basic_client->read_retries = 0;
     __ai_stop_alive_time();
     if ((frag == AI_PACKET_NO_FRAG) || (frag == AI_PACKET_FRAG_START)) {
         AI_PACKET_PT pkt_type = tuya_ai_basic_get_pkt_type(de_buf);
@@ -422,14 +419,6 @@ STATIC OPERATE_RET __ai_setup()
     return OPRT_OK;
 }
 
-VOID tuya_ai_client_deinit(VOID)
-{
-    if (ai_basic_client) {
-        ty_publish_event(EVENT_AI_CLIENT_CLOSE, NULL);
-        ai_basic_client->terminate = TRUE;
-    }
-}
-
 STATIC OPERATE_RET __ai_client_reset_evt(VOID *data)
 {
     core_kv_del(AI_DOMAIN_CA_KV_KEY);
@@ -441,10 +430,6 @@ STATIC VOID __ai_client_free(VOID)
     tuya_ai_biz_deinit();
     tuya_ai_mq_deinit();
     if (ai_basic_client) {
-        if (ai_basic_client->thread) {
-            core_thread_delete(ai_basic_client->thread);
-            ai_basic_client->thread = NULL;
-        }
         if (ai_basic_client->tid) {
             core_sw_timer_delete(ai_basic_client->tid);
             ai_basic_client->tid = NULL;
@@ -470,10 +455,23 @@ STATIC VOID __ai_client_free(VOID)
     return;
 }
 
+VOID tuya_ai_client_deinit(VOID)
+{
+    if (ai_basic_client) {
+        ai_worker_stop(AI_WORKER_CLIENT);
+        ai_worker_stop(AI_WORKER_BIZ);
+        __ai_client_set_state(AI_STATE_IDLE);
+        ty_publish_event(EVENT_AI_CLIENT_CLOSE, NULL);
+        __ai_client_free();
+    }
+}
+
 STATIC VOID __ai_client_thread_cb(PVOID_T args)
 {
     OPERATE_RET rt = OPRT_OK;
-    while (!ai_basic_client->terminate && core_thread_get_state(ai_basic_client->thread) == THREAD_STATE_RUNNING) {
+    UINT_T delay_ms = 0;
+    while (!ai_worker_wait_stop(AI_WORKER_CLIENT, delay_ms)) {
+        delay_ms = 0;
         switch (ai_basic_client->state) {
         case AI_STATE_IDLE:
             rt = __ai_idle();
@@ -494,17 +492,16 @@ STATIC VOID __ai_client_thread_cb(PVOID_T args)
             rt = __ai_auth_resp();
             break;
         case AI_STATE_RUNNING:
-            rt = __ai_running();
+            rt = __ai_running(&delay_ms);
             break;
         default:
             break;
         }
         if (OPRT_OK != rt) {
-            __ai_client_handle_err(rt);
+            delay_ms = __ai_client_handle_err(rt);
         }
     }
 
-    __ai_client_free();
     PR_NOTICE("ai client thread exit");
 }
 
@@ -516,7 +513,7 @@ STATIC OPERATE_RET __ai_client_create_task(VOID)
     thrd_param.thrdname     = "ai_client";
     thrd_param.stackDepth   = AI_CLIENT_STACK_SIZE;
 
-    rt = core_thread_create_and_start(&ai_basic_client->thread, NULL, NULL, __ai_client_thread_cb, NULL, &thrd_param);
+    rt = ai_worker_start(AI_WORKER_CLIENT, __ai_client_thread_cb, &thrd_param);
     if (OPRT_OK != rt) {
         PR_ERR("ai client thread create err, rt:%d", rt);
     }
@@ -557,12 +554,7 @@ VOID tuya_ai_client_reg_cb(AI_BASIC_DATA_HANDLE cb)
 
 BOOL_T tuya_ai_client_is_ready(VOID)
 {
-    if (ai_basic_client) {
-        if (!(ai_basic_client->terminate) && ai_basic_client->state == AI_STATE_RUNNING) {
-            return TRUE;
-        }
-    }
-    return FALSE;
+    return ai_basic_client && ai_basic_client->state == AI_STATE_RUNNING;
 }
 
 STATIC VOID tuya_ai_client_stop_ping(VOID)
@@ -648,15 +640,15 @@ OPERATE_RET tuya_ai_client_init(AI_MQTT_RECV_CB cb, AI_SECURITY_CFG_T *security_
     };
     memcpy(ai_basic_client->reconn, reconn, SIZEOF(reconn));
     memcpy(&ai_basic_client->security_cfg, security_cfg, SIZEOF(AI_SECURITY_CFG_T));
-    tuya_ai_mq_init(cb);
-    tuya_ai_biz_init();
+    TUYA_CALL_ERR_GOTO(tuya_ai_mq_init(cb), EXIT);
+    TUYA_CALL_ERR_GOTO(tuya_ai_biz_init(), EXIT);
     TUYA_CALL_ERR_GOTO(core_sw_timer_create(__ai_conn_refresh, NULL, &ai_basic_client->tid), EXIT);
-    TUYA_CALL_ERR_GOTO(__ai_client_create_task(), EXIT);
     TUYA_CALL_ERR_GOTO(core_sw_timer_create(__ai_alive_timeout, NULL, &ai_basic_client->alive_timeout_timer), EXIT);
     TUYA_CALL_ERR_GOTO(core_sw_timer_create(__ai_idle_check, NULL, &ai_basic_client->idle_check_timer), EXIT);
     TUYA_CALL_ERR_GOTO(core_workq_init_delayed(WORKQ_HIGHTPRI, __ai_ping, NULL, &ai_basic_client->alive_work), EXIT);
     tuya_cert_manager_reg(__ai_client_save_ca, __ai_client_restore_ca);
     ty_subscribe_event(EVENT_RESET, "ai_client", __ai_client_reset_evt, SUBSCRIBE_TYPE_ONETIME);
+    TUYA_CALL_ERR_GOTO(__ai_client_create_task(), EXIT);
     PR_NOTICE("ai client init success, version:%d", AI_VERSION);
     return rt;
 

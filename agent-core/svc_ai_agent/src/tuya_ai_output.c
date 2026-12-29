@@ -26,6 +26,7 @@
 #include "tuya_ai_agent.h"
 #include "tuya_ai_output.h"
 #include "tuya_ai_internal.h"
+#include "tuya_ai_private.h"
 #include "core_time_service.h"
 #include "mix_method.h"
 
@@ -49,29 +50,18 @@ typedef enum {
 } AI_OUTPUT_STATUS_E;
 
 typedef struct {
-    THREAD_HANDLE thread;
     AI_OUTPUT_CBS_T cbs;
     AI_OUTPUT_STATUS_E status;
     TUYA_RINGBUFF_T ringbuf;
     MUTEX_HANDLE mutex;
     CHAR_T *output_buf;
     UINT32_T offset;
-    BOOL_T terminate;
 } AUDIO_PLAYER_CTX_T;
 STATIC AUDIO_PLAYER_CTX_T ai_output_ctx;
 
 VOID tuya_ai_output_deinit(VOID)
 {
-    ai_output_ctx.terminate = TRUE;
-}
-
-#if (AI_OUTPUT_RINGBUF_SIZE > 0)
-STATIC VOID __ai_output_free(VOID)
-{
-    if (ai_output_ctx.thread) {
-        core_thread_delete(ai_output_ctx.thread);
-        ai_output_ctx.thread = NULL;
-    }
+    ai_worker_stop(AI_WORKER_OUTPUT);
     if (ai_output_ctx.mutex) {
         core_mutex_release(ai_output_ctx.mutex);
         ai_output_ctx.mutex = NULL;
@@ -88,16 +78,18 @@ STATIC VOID __ai_output_free(VOID)
     PR_DEBUG("ai output deinit");
 }
 
+#if (AI_OUTPUT_RINGBUF_SIZE > 0)
 STATIC VOID __ai_output_thread(void* arg)
 {
     OPERATE_RET rt = OPRT_OK;
+    UINT_T delay_ms = 0;
     AI_OUTPUT_STATUS_E cur_state = AI_OUTPUT_STOPPED;
     AI_OUTPUT_STATUS_E last_state = AI_OUTPUT_STOPPED;
     ai_output_ctx.offset = 0;
     UINT_T last_offset = 0;
     TIME_T time_now = 0, time_last = 0;
 
-    while (!ai_output_ctx.terminate && core_thread_get_state(ai_output_ctx.thread) == THREAD_STATE_RUNNING) {
+    while (!ai_worker_wait_stop(AI_WORKER_OUTPUT, delay_ms)) {
         cur_state = ai_output_ctx.status;
         switch (cur_state) {
         case AI_OUTPUT_PLAYING:
@@ -107,7 +99,7 @@ STATIC VOID __ai_output_thread(void* arg)
             if ((AI_OUTPUT_PLAYING == cur_state) && (0 == rt)) {
                 if (0 == ai_output_ctx.offset) {
                     core_mutex_unlock(ai_output_ctx.mutex);
-                    core_system_sleep(10);
+                    delay_ms = 10;
                     continue;
                 } else {
                     if (last_offset == ai_output_ctx.offset) {
@@ -172,13 +164,8 @@ STATIC VOID __ai_output_thread(void* arg)
 
         last_state = cur_state;
 
-        if (cur_state == AI_OUTPUT_STOPPED) {
-            core_system_sleep(AI_OUTPUT_TASK_DELAY);
-        } else {
-            core_system_sleep(1);
-        }
+        delay_ms = cur_state == AI_OUTPUT_STOPPED ? AI_OUTPUT_TASK_DELAY : 1;
     }
-    __ai_output_free();
 }
 #endif
 
@@ -201,7 +188,7 @@ OPERATE_RET tuya_ai_output_init(AI_OUTPUT_CBS_T *cbs)
     thrd_param.priority = THREAD_PRIO_1;
     thrd_param.thrdname = "ai_agent_output";
     thrd_param.stackDepth = AI_OUTPUT_STACK_SIZE;
-    rt = core_thread_create_and_start(&ai_output_ctx.thread, NULL, NULL, __ai_output_thread, NULL, &thrd_param);
+    rt = ai_worker_start(AI_WORKER_OUTPUT, __ai_output_thread, &thrd_param);
     if (OPRT_OK != rt) {
         PR_ERR("ai output thread create err, rt:%d", rt);
         goto EXIT;
@@ -211,7 +198,7 @@ OPERATE_RET tuya_ai_output_init(AI_OUTPUT_CBS_T *cbs)
     return rt;
 
 EXIT:
-    __ai_output_free();
+    tuya_ai_output_deinit();
 #else
     PR_DEBUG("ai output init success");
 #endif

@@ -92,8 +92,13 @@ typedef struct {
 OPERATE_RET tuya_ai_agent_init(AI_AGENT_CFG_T *cfg);
 
 /**
- * @brief ai agent deinit
+ * @brief Stop the Agent while keeping the IoT client alive.
  *
+ * Serialize init/deinit on a control thread. Stop application producers first.
+ * A control-thread shutdown waits for the Agent workers, so init can follow
+ * immediately. An Agent worker cannot wait for itself and queues shutdown
+ * instead. During that shutdown init returns OPRT_RESOURCE_NOT_READY.
+ * Forward requests from IoT and other service callbacks to the control thread.
  */
 VOID tuya_ai_agent_deinit(VOID);
 

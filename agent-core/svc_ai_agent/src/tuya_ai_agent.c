@@ -51,6 +51,8 @@
 #include "tuya_ai_input.h"
 #include "tuya_svc_devos.h"
 #include "tuya_ai_internal.h"
+#include "tuya_ai_private.h"
+#include "core_mutex.h"
 #include "tuya_list.h"
 #include "http_inf.h"
 #include "http_manager.h"
@@ -86,6 +88,11 @@ typedef struct {
     AI_VIDEO_STREAM_E      video_stream;
 } AI_AGENT_CTX_T;
 STATIC AI_AGENT_CTX_T ai_agent_ctx;
+
+/* A worker callback can request shutdown while its caller is still on the
+ * stack. Keep this guard independent of the context cleared by deinit. */
+STATIC MUTEX_HANDLE agent_mutex = NULL;
+STATIC BOOL_T deinit_pending = FALSE;
 
 STATIC OPERATE_RET __mcp_handle(CHAR_T *sid, CHAR_T *eid, CHAR_T *data);
 STATIC VOID tuya_ai_agent_set_eid(AI_EVENT_ID eid);
@@ -1125,6 +1132,15 @@ OPERATE_RET tuya_ai_agent_init(AI_AGENT_CFG_T *cfg)
 {
     OPERATE_RET rt = OPRT_OK;
     TUYA_CHECK_NULL_RETURN(cfg, OPRT_INVALID_PARM);
+    if (!agent_mutex) {
+        TUYA_CALL_ERR_RETURN(core_mutex_create_init(&agent_mutex));
+    }
+    TUYA_CALL_ERR_RETURN(core_mutex_lock(agent_mutex));
+    BOOL_T pending = deinit_pending;
+    core_mutex_unlock(agent_mutex);
+    if (pending) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
 
 #if defined(ENABLE_JOYINSIDE) && (ENABLE_JOYINSIDE == 1)
     if (cfg->jd_cfg) {
@@ -1145,7 +1161,6 @@ OPERATE_RET tuya_ai_agent_init(AI_AGENT_CFG_T *cfg)
         cfg->security_cfg.video_er = AI_VIDEO_ENCRYPT_I_FR_ALL;
         cfg->security_cfg.image_er = AI_IMAGE_ENCRYPT_ALL;
 #endif
-        TUYA_CALL_ERR_GOTO(tuya_ai_client_init(__ai_agent_mq_handle, &cfg->security_cfg), EXIT);
         ty_subscribe_event(EVENT_AI_SESSION_CLOSE, "ai.agent", __ai_session_closed_evt, SUBSCRIBE_TYPE_NORMAL);
 #if defined(ENABLE_JOYINSIDE) && (ENABLE_JOYINSIDE == 1)
     }
@@ -1154,6 +1169,10 @@ OPERATE_RET tuya_ai_agent_init(AI_AGENT_CFG_T *cfg)
     ty_subscribe_event(EVENT_DEVOS_STATE_CHANGE, "ai.agent", __ai_devos_state_evt, SUBSCRIBE_TYPE_NORMAL);
     TUYA_CALL_ERR_GOTO(tuya_ai_input_init(), EXIT);
     TUYA_CALL_ERR_GOTO(tuya_ai_output_init(&cfg->output), EXIT);
+    /* Start the producer only after the consumers and callbacks are ready. */
+    if (!ai_agent_ctx.enable_joyinside) {
+        TUYA_CALL_ERR_GOTO(tuya_ai_client_init(__ai_agent_mq_handle, &cfg->security_cfg), EXIT);
+    }
     PR_NOTICE("ai agent init");
     return rt;
 
@@ -1162,8 +1181,12 @@ EXIT:
     return rt;
 }
 
-VOID tuya_ai_agent_deinit(VOID)
+STATIC VOID __ai_agent_shutdown(VOID *data)
 {
+    (void)data;
+    /* Input can send through Biz. Keep its buffers and output alive while
+     * the client finishes dispatching its last packet. */
+    ai_worker_stop(AI_WORKER_INPUT);
     if (ai_agent_ctx.enable_joyinside) {
 #if defined(ENABLE_JOYINSIDE) && (ENABLE_JOYINSIDE == 1)
         joyinside_client_deinit();
@@ -1185,7 +1208,37 @@ VOID tuya_ai_agent_deinit(VOID)
     }
     memset(&ai_agent_ctx, 0, SIZEOF(ai_agent_ctx));
     PR_NOTICE("ai agent deinit");
-    return;
+    core_mutex_lock(agent_mutex);
+    deinit_pending = FALSE;
+    core_mutex_unlock(agent_mutex);
+}
+
+VOID tuya_ai_agent_deinit(VOID)
+{
+    if (!agent_mutex) {
+        return;
+    }
+    core_mutex_lock(agent_mutex);
+    if (deinit_pending) {
+        core_mutex_unlock(agent_mutex);
+        return;
+    }
+    deinit_pending = TRUE;
+    core_mutex_unlock(agent_mutex);
+
+    if (!ai_worker_is_current()) {
+        __ai_agent_shutdown(NULL);
+        return;
+    }
+
+    /* Never wait for the thread which is executing this callback. */
+    int rt = core_workq_schedule(WORKQ_SYSTEM, __ai_agent_shutdown, NULL);
+    if (rt != OPRT_OK) {
+        core_mutex_lock(agent_mutex);
+        deinit_pending = FALSE;
+        core_mutex_unlock(agent_mutex);
+        PR_ERR("schedule agent shutdown failed: %d", rt);
+    }
 }
 
 STATIC USHORT_T __ai_agent_get_send_id(AI_PACKET_PT type, AI_AGENT_SESSION_T *session)

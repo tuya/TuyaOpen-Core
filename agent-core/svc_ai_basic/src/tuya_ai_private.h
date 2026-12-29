@@ -29,4 +29,18 @@
 #define OS_MALLOC(size)       core_malloc(size)
 #define OS_FREE(ptr)          core_free(ptr)
 
+/* Each singleton has one worker. Start and stop are serialized by its owner. */
+typedef enum {
+    AI_WORKER_CLIENT,
+    AI_WORKER_INPUT,
+    AI_WORKER_OUTPUT,
+    AI_WORKER_BIZ,
+    AI_WORKER_COUNT
+} AI_WORKER_E;
+
+OPERATE_RET ai_worker_start(AI_WORKER_E id, THREAD_FUNC_CB run, const THREAD_CFG_T *cfg);
+BOOL_T ai_worker_wait_stop(AI_WORKER_E id, UINT_T timeout_ms);
+VOID ai_worker_stop(AI_WORKER_E id);
+BOOL_T ai_worker_is_current(VOID);
+
 #endif
