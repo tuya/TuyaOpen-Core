@@ -1597,9 +1597,10 @@ STATIC INT_T __ai_baisc_read_pkt_head(CHAR_T *recv_buf)
     INT_T recv_len = 0;
 
     while (total_recv_len < need_recv_len) {
-        recv_len = tuya_transporter_read(ai_basic_proto->transporter, (UCHAR_T *)recv_buf + total_recv_len, need_recv_len - total_recv_len, AI_SEND_SOCKET_TIMEOUT);
+        recv_len = ai_client_read(ai_basic_proto->transporter, (UCHAR_T *)recv_buf + total_recv_len,
+                                  need_recv_len - total_recv_len, AI_SEND_SOCKET_TIMEOUT);
         if (recv_len <= 0) {
-            if (total_recv_len == 0) {
+            if (total_recv_len == 0 || ai_client_is_stopping()) {
                 return recv_len;
             } else {
                 PR_ERR("recv head err, rt:%d, %d, %d", recv_len, need_recv_len, total_recv_len);
@@ -1620,8 +1621,12 @@ STATIC INT_T __ai_baisc_read_pkt_head(CHAR_T *recv_buf)
 
     total_recv_len = 0;
     while (total_recv_len < need_recv_len) {
-        recv_len = tuya_transporter_read(ai_basic_proto->transporter, (UCHAR_T *)recv_buf + offset + total_recv_len, need_recv_len - total_recv_len, AI_SEND_SOCKET_TIMEOUT);
+        recv_len = ai_client_read(ai_basic_proto->transporter, (UCHAR_T *)recv_buf + offset + total_recv_len,
+                                  need_recv_len - total_recv_len, AI_SEND_SOCKET_TIMEOUT);
         if (recv_len <= 0) {
+            if (ai_client_is_stopping()) {
+                return recv_len;
+            }
             PR_ERR("recv length err, rt:%d, %d", recv_len, need_recv_len);
             return OPRT_COM_ERROR;
         }
@@ -1742,8 +1747,12 @@ OPERATE_RET tuya_ai_basic_pkt_read(CHAR_T **out, UINT_T *out_len, AI_FRAG_FLAG *
     BOOL_T read_timeout_flag = FALSE;
     while (packet_len + head_len > offset) {
         continue_recv_len = packet_len + head_len - offset;
-        recv_len = tuya_transporter_read(ai_basic_proto->transporter, (UCHAR_T *)(recv_buf + offset), continue_recv_len, AI_SEND_SOCKET_TIMEOUT);
+        recv_len = ai_client_read(ai_basic_proto->transporter, (UCHAR_T *)(recv_buf + offset),
+                                  continue_recv_len, AI_SEND_SOCKET_TIMEOUT);
         if (recv_len <= 0) {
+            if (ai_client_is_stopping()) {
+                goto EXIT;
+            }
             PR_ERR("read ai pkt body failed, rt:%d, %d, %d", recv_len, continue_recv_len, read_timeout_flag);
             if ((recv_len == OPRT_RESOURCE_NOT_READY) && (!read_timeout_flag)) {
                 PR_NOTICE("continue read again, because of resource not ready");
@@ -2024,7 +2033,9 @@ OPERATE_RET tuya_ai_auth_resp(VOID)
 
     rt = tuya_ai_basic_pkt_read(&de_buf, &de_len, &frag);
     if (OPRT_OK != rt) {
-        PR_ERR("recv auth resp failed, rt:%d", rt);
+        if (!ai_client_is_stopping()) {
+            PR_ERR("recv auth resp failed, rt:%d", rt);
+        }
         return rt;
     } else if (NULL == de_buf) {
         PR_ERR("recv auth resp buf is null");

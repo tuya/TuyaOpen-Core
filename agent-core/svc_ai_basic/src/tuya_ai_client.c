@@ -50,6 +50,8 @@
 #include "tuya_svc_netmgr.h"
 #include "core_workq_service.h"
 #include "core_memory.h"
+#include "core_mutex.h"
+#include "core_network.h"
 #include "tuya_ai_client.h"
 #include "base_event.h"
 #include "tuya_ai_biz.h"
@@ -100,6 +102,9 @@ typedef struct {
     TIMER_ID             alive_timeout_timer;
     BYTE_T               heartbeat_lost_cnt;
     AI_BASIC_DATA_HANDLE cb;
+    MUTEX_HANDLE         read_mutex;
+    tuya_transporter_t   active_read;
+    BOOL_T               stopping;
     UINT_T               read_retries;
     TIME_T               start_time;
     BOOL_T               idle_check_enable;
@@ -109,6 +114,61 @@ typedef struct {
 } AI_BASIC_CLIENT_T;
 
 STATIC AI_BASIC_CLIENT_T *ai_basic_client = NULL;
+
+/* Only the client worker reads and replaces the transport. Publish it for
+ * the duration of a read so shutdown cannot race a reconnect or fd reuse. */
+INT_T ai_client_read(tuya_transporter_t transport, UCHAR_T *buf, INT_T len, INT_T timeout_ms)
+{
+    AI_BASIC_CLIENT_T *client = ai_basic_client;
+    if (!client) {
+        return tuya_transporter_read(transport, buf, len, timeout_ms);
+    }
+    core_mutex_lock(client->read_mutex);
+    if (client->stopping) {
+        core_mutex_unlock(client->read_mutex);
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    client->active_read = transport;
+    core_mutex_unlock(client->read_mutex);
+
+    INT_T ret = tuya_transporter_read(transport, buf, len, timeout_ms);
+
+    core_mutex_lock(client->read_mutex);
+    client->active_read = NULL;
+    if (client->stopping) {
+        ret = OPRT_RESOURCE_NOT_READY;
+    }
+    core_mutex_unlock(client->read_mutex);
+    return ret;
+}
+
+BOOL_T ai_client_is_stopping(VOID)
+{
+    AI_BASIC_CLIENT_T *client = ai_basic_client;
+    if (!client) {
+        return FALSE;
+    }
+    core_mutex_lock(client->read_mutex);
+    BOOL_T stopping = client->stopping;
+    core_mutex_unlock(client->read_mutex);
+    return stopping;
+}
+
+STATIC VOID __ai_client_stop_read(AI_BASIC_CLIENT_T *client)
+{
+    core_mutex_lock(client->read_mutex);
+    client->stopping = TRUE;
+    if (client->active_read) {
+        INT_T fd = -1;
+        if (tuya_transporter_ctrl(client->active_read, TUYA_TRANSPORTER_GET_TCP_SOCKET, &fd) == OPRT_OK && fd >= 0) {
+            /* Shut down receive only. The normal teardown still owns close. */
+            if (core_net_shutdown(fd, 0) != OPRT_OK) {
+                PR_WARN("failed to wake AI client read");
+            }
+        }
+    }
+    core_mutex_unlock(client->read_mutex);
+}
 
 STATIC UINT_T __ai_get_random_value(UINT_T min, UINT_T max)
 {
@@ -446,6 +506,9 @@ STATIC VOID __ai_client_free(VOID)
             core_workq_cancel_delayed(ai_basic_client->alive_work);
             ai_basic_client->alive_work = NULL;
         }
+        if (ai_basic_client->read_mutex) {
+            core_mutex_release(ai_basic_client->read_mutex);
+        }
         OS_FREE(ai_basic_client);
         ai_basic_client = NULL;
         PR_NOTICE("ai client deinit");
@@ -458,6 +521,7 @@ STATIC VOID __ai_client_free(VOID)
 VOID tuya_ai_client_deinit(VOID)
 {
     if (ai_basic_client) {
+        __ai_client_stop_read(ai_basic_client);
         ai_worker_stop(AI_WORKER_CLIENT);
         ai_worker_stop(AI_WORKER_BIZ);
         __ai_client_set_state(AI_STATE_IDLE);
@@ -495,6 +559,9 @@ STATIC VOID __ai_client_thread_cb(PVOID_T args)
             rt = __ai_running(&delay_ms);
             break;
         default:
+            break;
+        }
+        if (ai_client_is_stopping()) {
             break;
         }
         if (OPRT_OK != rt) {
@@ -640,6 +707,7 @@ OPERATE_RET tuya_ai_client_init(AI_MQTT_RECV_CB cb, AI_SECURITY_CFG_T *security_
     };
     memcpy(ai_basic_client->reconn, reconn, SIZEOF(reconn));
     memcpy(&ai_basic_client->security_cfg, security_cfg, SIZEOF(AI_SECURITY_CFG_T));
+    TUYA_CALL_ERR_GOTO(core_mutex_create_init(&ai_basic_client->read_mutex), EXIT);
     TUYA_CALL_ERR_GOTO(tuya_ai_mq_init(cb), EXIT);
     TUYA_CALL_ERR_GOTO(tuya_ai_biz_init(), EXIT);
     TUYA_CALL_ERR_GOTO(core_sw_timer_create(__ai_conn_refresh, NULL, &ai_basic_client->tid), EXIT);

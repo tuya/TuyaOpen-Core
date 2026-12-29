@@ -21,3 +21,15 @@ foreach(scenario IN ITEMS offline early session callback backoff)
     add_test(NAME agent_${scenario} COMMAND agent_restart ${scenario})
     set_tests_properties(agent_${scenario} PROPERTIES TIMEOUT 10)
 endforeach()
+
+add_executable(agent_read_stop read_stop.c)
+target_include_directories(agent_read_stop PRIVATE ../../agent-core/svc_ai_basic/src)
+target_compile_options(agent_read_stop PRIVATE -UNDEBUG -Wall)
+target_link_libraries(agent_read_stop PRIVATE ${demo_libs})
+foreach(fn IN ITEMS tuya_iot_client_get tuya_svc_netmgr_get_status core_time_check_time_sync
+        core_netif_get_ip tuya_ai_mq_ser_cfg_req tuya_ai_basic_client_hello tuya_ai_auth_resp
+        tuya_transporter_create)
+    target_link_options(agent_read_stop PRIVATE "-Wl,--wrap=${fn}")
+endforeach()
+add_test(NAME agent_read_stop COMMAND agent_read_stop)
+set_tests_properties(agent_read_stop PROPERTIES TIMEOUT 8)

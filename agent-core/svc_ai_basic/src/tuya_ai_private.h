@@ -25,6 +25,7 @@
 
 #include "core_memory.h"
 #include "core_thread.h"
+#include "tuya_transporter.h"
 
 #define OS_MALLOC(size)       core_malloc(size)
 #define OS_FREE(ptr)          core_free(ptr)
@@ -42,5 +43,8 @@ OPERATE_RET ai_worker_start(AI_WORKER_E id, THREAD_FUNC_CB run, const THREAD_CFG
 BOOL_T ai_worker_wait_stop(AI_WORKER_E id, UINT_T timeout_ms);
 VOID ai_worker_stop(AI_WORKER_E id);
 BOOL_T ai_worker_is_current(VOID);
+
+BOOL_T ai_client_is_stopping(VOID);
+INT_T ai_client_read(tuya_transporter_t transport, UCHAR_T *buf, INT_T len, INT_T timeout_ms);
 
 #endif
