@@ -555,6 +555,9 @@ static void mqtt_client_connected_on(void *context, void *user_data)
      * only retries it if that attempt failed. tuya_lan_enable() is idempotent. */
     tuya_lan_enable();
 
+    /* LAN and BLE can report before MQTT initialization or during a restart. */
+    tuya_iot_dp_on_connected(client);
+
     /* Send connected event*/
     client->event.id = TUYA_EVENT_MQTT_CONNECTED;
     client->event.type = TUYA_DATE_TYPE_UNDEFINED;
@@ -977,6 +980,8 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
         tuya_mqtt_stop(&client->mqctx);
     }
     tuya_mqtt_destory(&client->mqctx);
+    client->is_activated = false;
+    tuya_iot_dp_sync_stop(client);
 
     if (client->matop.config.mqctx && client->matop.config.devid) {
         matop_serice_destory(&client->matop);
@@ -1007,7 +1012,6 @@ int tuya_iot_destroy(tuya_iot_client_t *client)
 
     client->state = STATE_IDLE;
     client->nextstate = STATE_IDLE;
-    client->is_activated = false;
 
     return OPRT_OK;
 }
@@ -1335,7 +1339,9 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
     ble_netcfg_stop();
 #endif
     /* Clean client local data */
+    tuya_iot_dp_sync_stop(client);
     dp_schema_delete(client->activate.devid);
+    client->schema = NULL;
     core_kv_del((const char *)(client->activate.schemaId));
     core_kv_del((const char *)(client->config.storage_namespace));
     char version_key[32];
@@ -1353,7 +1359,8 @@ int tuya_iot_activated_data_remove(tuya_iot_client_t *client)
 }
 
 static int tuya_iot_dp_report_json_common(tuya_iot_client_t *client, const char *dps, const char *time,
-                                          tuya_dp_notify_cb_t cb, void *user_data, int timeout_ms, bool async)
+                                          tuya_dp_notify_cb_t cb, void *user_data, int timeout_ms,
+                                          mqtt_publish_check_cb_t check)
 {
     if (client == NULL || dps == NULL) {
         PR_ERR("param error");
@@ -1386,15 +1393,21 @@ static int tuya_iot_dp_report_json_common(tuya_iot_client_t *client, const char 
         }
     }
 
-    /* Report buffer */
+    /* DP reports always queue. A callback selects QoS 1, not where the write runs. */
     tuya_dev_evt_notify(DEV_EVT_DP_PROCESS, ACTION_BEFORE, NULL);
-    ret = tuya_mqtt_protocol_data_publish_common(&client->mqctx, PRO_DATA_PUSH, (const uint8_t *)buffer,
-                                                 (uint16_t)printlen, (mqtt_publish_notify_cb_t)cb, user_data,
-                                                 timeout_ms, async);
+    ret = tuya_mqtt_protocol_data_enqueue(&client->mqctx, PRO_DATA_PUSH, (const uint8_t *)buffer, (uint16_t)printlen,
+                                          cb, user_data, timeout_ms, check);
     tuya_dev_evt_notify(DEV_EVT_DP_PROCESS, ACTION_AFTER, NULL);
     core_free(buffer);
     return ret;
 }
+
+int tuya_iot_dp_report_snapshot(tuya_iot_client_t *client, const char *json, dp_rept_valid_t *snapshot,
+                                tuya_dp_notify_cb_t cb, mqtt_publish_check_cb_t check)
+{
+    return tuya_iot_dp_report_json_common(client, json, NULL, cb, snapshot, 5000, check);
+}
+
 /**
  * @brief Reports device status asynchronously in JSON format.
  *
@@ -1420,7 +1433,7 @@ static int tuya_iot_dp_report_json_common(tuya_iot_client_t *client, const char 
 int tuya_iot_dp_report_json_async(tuya_iot_client_t *client, const char *dps, const char *time, tuya_dp_notify_cb_t cb,
                                   void *user_data, int timeout_ms)
 {
-    return tuya_iot_dp_report_json_common(client, dps, time, cb, user_data, timeout_ms, true);
+    return tuya_iot_dp_report_json_common(client, dps, time, cb, user_data, timeout_ms, NULL);
 }
 
 /**
@@ -1442,7 +1455,7 @@ int tuya_iot_dp_report_json_async(tuya_iot_client_t *client, const char *dps, co
 int tuya_iot_dp_report_json_with_notify(tuya_iot_client_t *client, const char *dps, const char *time,
                                         tuya_dp_notify_cb_t cb, void *user_data, int timeout_ms)
 {
-    return tuya_iot_dp_report_json_common(client, dps, time, cb, user_data, timeout_ms, false);
+    return tuya_iot_dp_report_json_common(client, dps, time, cb, user_data, timeout_ms, NULL);
 }
 
 /**
@@ -1460,7 +1473,7 @@ int tuya_iot_dp_report_json_with_notify(tuya_iot_client_t *client, const char *d
  */
 int tuya_iot_dp_report_json_with_time(tuya_iot_client_t *client, const char *dps, const char *time)
 {
-    return tuya_iot_dp_report_json_common(client, dps, time, NULL, NULL, 0, false);
+    return tuya_iot_dp_report_json_common(client, dps, time, NULL, NULL, 0, NULL);
 }
 
 /**

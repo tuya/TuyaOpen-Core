@@ -13,7 +13,7 @@
  * the "lan_sock_loop" thread. Each iteration takes at most one queued reader
  * update, runs every reader's pre_select hook, and, when at least one
  * descriptor is registered, calls core_net_select() on the read and exception
- * sets with a one-second timeout. Exception descriptors invoke their err
+ * sets (100 ms with clients, one second otherwise). Exceptions invoke their err
  * hook, readable descriptors their read hook, and the loop ends when
  * tuya_sock_loop_disable() clears the terminate flag; each reader's quit hook
  * then runs before the resources are released and tuya_lan_exit() is called.
@@ -214,10 +214,13 @@ void tuya_sock_loop_run(void *data)
             continue;
         }
 
+        tuya_lan_dp_report_flush();
         core_net_fd_zero(rfds);
         core_net_fd_zero(efds);
         __sock_table_set_fds(rfds, efds);
-        actv_cnt = core_net_select(g_sloop->max_sock + 1, rfds, NULL, efds, 1 * 1000);
+        /* Keep idle power unchanged when no panel is connected. */
+        int timeout_ms = tuya_lan_is_connected() ? 100 : 1000;
+        actv_cnt = core_net_select(g_sloop->max_sock + 1, rfds, NULL, efds, timeout_ms);
         if (actv_cnt < 0) {
             PR_ERR("errno:%d", core_net_get_errno());
             __sock_select_err_handle();

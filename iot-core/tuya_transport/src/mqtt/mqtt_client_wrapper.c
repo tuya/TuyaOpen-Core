@@ -24,6 +24,7 @@
 #include "core_system.h"
 #include "core_memory.h"
 #include "core_mutex.h"
+#include "core_network.h"
 
 #define log_debug PR_DEBUG
 #define log_error PR_ERR
@@ -53,6 +54,12 @@ static MUTEX_HANDLE s_mqtt_lock = NULL;
  * delay up to the tick (for example 10 ms), still far above what the cloud
  * link needs. */
 #define MQTT_YIELD_GAP_MS 1
+
+/* Bound consecutive receive passes so a busy socket cannot starve publishes.
+ * core_net_select treats a zero timeout as an indefinite wait. */
+#define MQTT_RX_BATCH_MAX 4U
+#define MQTT_RX_BATCH_MS  20U
+#define MQTT_RX_PROBE_MS  1
 
 static inline void __mqtt_lock(void)
 {
@@ -101,12 +108,18 @@ typedef struct {
      * and waits for the rest, closing the free-after-lock window where a
      * publisher blocked on s_mqtt_lock would touch freed memory. */
     volatile int refs;
-    /* Set without taking the connection lock by disconnect/deinit/free so the
-     * lock-free idle poll stops within one slice instead of a full period. */
+    /* Set before waking the idle poll, without taking the connection lock. */
     volatile int poll_abort;
-    /* Any packet handled by the coreMQTT callback since the last check: skip
-     * the long idle poll once, so back-to-back packets are drained promptly. */
-    volatile int rx_activity;
+    /* One nonblocking loopback socket per client. Once published it stays
+     * valid through reconnects until the last client reference is gone. */
+    int wake_fd;
+    uint16_t wake_port;
+    int wake_state;
+    /* Skip one idle poll after a send or receive. A bounded publish batch
+     * must give ProcessLoop a turn without sleeping a second between batches. */
+    volatile int io_activity;
+    /* Give the DP work queue time to post its response before going idle. */
+    uint64_t reply_window_until;
     /* One-shot receive timeout for the next network_read (0 = default cap).
      * Written and consumed on the cloud task only; set when draining. */
     int read_timeout_override_ms;
@@ -151,6 +164,47 @@ static inline void __client_unref(mqtt_client_context_t *context)
     (void)__atomic_sub_fetch(&context->refs, 1, __ATOMIC_ACQ_REL);
 }
 
+enum { MQTT_WAKE_IDLE, MQTT_WAKE_WAITING, MQTT_WAKE_PENDING };
+
+/* Connect already owns both locks. Allocate the optional descriptor only
+ * after the cloud connection succeeds, so it cannot take the last TCP slot. */
+static void mqtt_wake_open(mqtt_client_context_t *context)
+{
+    if (context->wake_port || context->wake_fd < 0) {
+        return;
+    }
+    int fd = core_net_socket_create(PROTOCOL_UDP);
+    uint16_t port = 0;
+    if (fd >= 0 && fd < (int)(sizeof(TUYA_FD_SET_T) * 8) && core_net_set_block(fd, false) == OPRT_OK &&
+        core_net_bind(fd, TY_IPADDR_LOOPBACK, 0) == 0 && core_net_getsockname(fd, NULL, &port) == OPRT_OK && port) {
+        context->wake_fd = fd;
+        context->wake_port = port;
+        return;
+    }
+    if (fd >= 0) {
+        core_net_close(fd);
+    }
+    context->wake_fd = -1;
+    PR_WARN("MQTT loopback unavailable, using sliced idle poll");
+}
+
+void mqtt_client_wake(void *client)
+{
+    mqtt_client_context_t *context = client;
+    if (!context || !__client_ref(context)) {
+        return;
+    }
+    /* Coalesce notifications, never the publishes. The exchange also
+     * remembers work queued between the service drain and the idle wait. */
+    int prev = __atomic_exchange_n(&context->wake_state, MQTT_WAKE_PENDING, __ATOMIC_ACQ_REL);
+    if (prev == MQTT_WAKE_WAITING && context->wake_port) {
+        uint8_t byte = 1;
+        /* Best effort: the next poll timeout still services the queue. */
+        core_net_send_to(context->wake_fd, &byte, sizeof(byte), TY_IPADDR_LOOPBACK, context->wake_port);
+    }
+    __client_unref(context);
+}
+
 static inline int __poll_abort_get(const mqtt_client_context_t *context)
 {
     return __atomic_load_n(&context->poll_abort, __ATOMIC_ACQUIRE);
@@ -159,6 +213,9 @@ static inline int __poll_abort_get(const mqtt_client_context_t *context)
 static inline void __poll_abort_set(mqtt_client_context_t *context, int abort)
 {
     __atomic_store_n(&context->poll_abort, abort, __ATOMIC_RELEASE);
+    if (abort) {
+        mqtt_client_wake(context);
+    }
 }
 
 /* The MQTTContext_t of coreMQTT v5.0.2 has no userData field: the wrapper
@@ -208,7 +265,7 @@ static void core_mqtt_library_callback(struct MQTTContext *pContext, struct MQTT
     }
 
     /* A packet was consumed: the next yield drains without a long poll. */
-    __atomic_store_n(&context->rx_activity, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&context->io_activity, 1, __ATOMIC_RELEASE);
 
     uint16_t msgid = pDeserializedInfo->packetIdentifier;
 
@@ -216,6 +273,7 @@ static void core_mqtt_library_callback(struct MQTTContext *pContext, struct MQTT
      * type is used for the dup, QoS, and retain flags. Hence masking
      * out the lower bits to check if the packet is publish. */
     if ((pPacketInfo->type & 0xF0U) == MQTT_PACKET_TYPE_PUBLISH) {
+        context->reply_window_until = core_system_get_millisecond() + 250U;
         if (context->config.on_message == NULL) {
             return;
         }
@@ -285,8 +343,7 @@ void mqtt_client_free(void *client)
         return;
     }
 
-    /* Stop the lock-free idle poll before taking the connection lock: yield
-     * holds it while polling and checks this flag between slices. */
+    /* Wake the receiver before waiting for the connection lock it holds. */
     __poll_abort_set(context, 1);
 
     __conn_lock();
@@ -310,6 +367,9 @@ void mqtt_client_free(void *client)
             return;
         }
         core_system_sleep(1);
+    }
+    if (context->wake_port) {
+        core_net_close(context->wake_fd);
     }
     core_free(context);
 }
@@ -597,6 +657,7 @@ mqtt_client_status_t mqtt_client_connect(void *client)
         return MQTT_STATUS_CONNECT_FAILED;
     }
 
+    mqtt_wake_open(context);
     /* CONNECTED before on_connected: its subscribe/publish calls check the
      * state and must not fail fast. Callbacks must not re-enter
      * connect/disconnect (they would run while conn_lock is held). */
@@ -618,8 +679,7 @@ static mqtt_client_status_t __mqtt_client_disconnect(mqtt_client_context_t *cont
     }
     MQTTStatus_t mqtt_status;
 
-    /* Cut a lock-free idle poll short before waiting for the connection lock:
-     * yield checks this flag between poll slices. */
+    /* Wake the receiver before waiting for the connection lock it holds. */
     __poll_abort_set(context, 1);
 
     uint64_t t0 = core_system_get_millisecond();
@@ -764,6 +824,18 @@ uint16_t mqtt_client_unsubscribe(void *client, const char *topic, uint8_t qos)
     return msgid;
 }
 
+/* Called under the MQTT lock. The transport owns these records until
+ * PUBACK or a clean reconnect, even if a service callback has timed out. */
+static bool mqtt_has_publish_slot(const mqtt_client_context_t *context)
+{
+    for (size_t i = 0; i < MQTT_WRAPPER_MAX_PENDING; ++i) {
+        if (context->outgoing_records[i].packetId == MQTT_PACKET_ID_INVALID) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint16_t mqtt_client_publish(void *client, const char *topic, const uint8_t *payload, size_t length, uint8_t qos)
 {
     mqtt_client_context_t *context = (mqtt_client_context_t *)client;
@@ -788,6 +860,13 @@ uint16_t mqtt_client_publish(void *client, const char *topic, const uint8_t *pay
         __client_unref(context);
         return 0;
     }
+    /* Check capacity in the same critical section as MQTT_Publish. A full
+     * window must not consume a packet ID or attempt another QoS 1 write. */
+    if (qos != MQTT_QOS_0 && !mqtt_has_publish_slot(context)) {
+        __mqtt_unlock();
+        __client_unref(context);
+        return 0;
+    }
     t_lock = core_system_get_millisecond();
     uint16_t msgid = MQTT_GetPacketId(&context->mqclient);
 
@@ -798,6 +877,9 @@ uint16_t mqtt_client_publish(void *client, const char *topic, const uint8_t *pay
                                                           .pPayload = payload,
                                                           .payloadLength = length},
                                msgid);
+    if (mqtt_status == MQTTSuccess) {
+        __atomic_store_n(&context->io_activity, 1, __ATOMIC_RELEASE);
+    }
 
     __mqtt_unlock();
     /* Diagnosis: separate the lock wait from the send so a slow publish can
@@ -812,6 +894,72 @@ uint16_t mqtt_client_publish(void *client, const char *topic, const uint8_t *pay
         return 0;
     }
     return msgid;
+}
+
+/* Caller holds the MQTT lock while querying TLS state. */
+static bool mqtt_tls_pending(mqtt_client_context_t *context)
+{
+    int pending = 0;
+    return context->network != NULL &&
+           tuya_transporter_ctrl(context->network, TUYA_TRANSPORTER_TLS_PENDING, &pending) == OPRT_OK && pending > 0;
+}
+
+/* Poll without the MQTT lock. The connection lock keeps the socket alive. */
+static int mqtt_rx_probe(mqtt_client_context_t *context)
+{
+    int ready = 0;
+    __conn_lock();
+    if (__link_state_get(context) == MQTT_LINK_CONNECTED && !__poll_abort_get(context) && context->network != NULL) {
+        ready = tuya_transporter_poll_read(context->network, MQTT_RX_PROBE_MS);
+    }
+    __conn_unlock();
+    return ready;
+}
+
+/* This is the TCP/TLS read poll with an extra local descriptor. The
+ * connection lock protects the transport for the entire wait. */
+static int mqtt_wait_readable(mqtt_client_context_t *context, int fd, int timeout)
+{
+    TUYA_FD_SET_T reads, errors;
+    core_net_fd_zero(&reads);
+    core_net_fd_zero(&errors);
+    if (core_net_fd_set(fd, &reads) || core_net_fd_set(fd, &errors) || core_net_fd_set(context->wake_fd, &reads)) {
+        return -1;
+    }
+    int maxfd = fd > context->wake_fd ? fd : context->wake_fd;
+    int ready = core_net_select(maxfd + 1, &reads, NULL, &errors, timeout);
+    if (ready > 0 && core_net_fd_isset(context->wake_fd, &reads)) {
+        uint8_t byte;
+        core_net_recvfrom(context->wake_fd, &byte, sizeof(byte), NULL, NULL);
+    }
+    return ready > 0 && core_net_fd_isset(fd, &errors) ? -1 : ready;
+}
+
+static int mqtt_idle_poll(mqtt_client_context_t *context, int remaining, bool *woken)
+{
+    int fd = -1;
+    if (context->wake_port &&
+        tuya_transporter_ctrl(context->network, TUYA_TRANSPORTER_GET_TCP_SOCKET, &fd) != OPRT_OK) {
+        fd = -1;
+    }
+    int limit = MQTT_IDLE_POLL_SLICE_MS > 0U ? (int)MQTT_IDLE_POLL_SLICE_MS : remaining;
+    if (fd < 0 && limit > 50) {
+        limit = 50; /* Ports without a selectable loopback still check for queued work. */
+    }
+    int ready = 0;
+    int prev = __atomic_exchange_n(&context->wake_state, MQTT_WAKE_WAITING, __ATOMIC_ACQ_REL);
+    while (prev != MQTT_WAKE_PENDING && remaining > 0 && !__poll_abort_get(context) &&
+           __atomic_load_n(&context->wake_state, __ATOMIC_ACQUIRE) == MQTT_WAKE_WAITING) {
+        int slice = remaining < limit ? remaining : limit;
+        ready = fd < 0 ? tuya_transporter_poll_read(context->network, slice) : mqtt_wait_readable(context, fd, slice);
+        if (ready != 0) {
+            break;
+        }
+        remaining -= slice;
+    }
+    int last = __atomic_exchange_n(&context->wake_state, MQTT_WAKE_IDLE, __ATOMIC_ACQ_REL);
+    *woken = prev == MQTT_WAKE_PENDING || last == MQTT_WAKE_PENDING;
+    return ready;
 }
 
 mqtt_client_status_t mqtt_client_yield(void *client)
@@ -844,46 +992,30 @@ mqtt_client_status_t mqtt_client_yield(void *client)
         __client_unref(context);
         return MQTT_STATUS_SUCCESS;
     }
-    skip_poll = __atomic_exchange_n(&context->rx_activity, 0, __ATOMIC_ACQ_REL) != 0;
-    if (context->network != NULL) {
-        int pending = 0;
-
-        if (tuya_transporter_ctrl(context->network, TUYA_TRANSPORTER_TLS_PENDING, &pending) == OPRT_OK && pending > 0) {
-            skip_poll = true;
-        }
+    skip_poll = __atomic_exchange_n(&context->io_activity, 0, __ATOMIC_ACQ_REL) != 0;
+    bool awaiting_reply = core_system_get_millisecond() < context->reply_window_until;
+    if (!skip_poll) {
+        skip_poll = mqtt_tls_pending(context);
     }
     __mqtt_unlock();
 
+    bool woken = false;
     if (!skip_poll) {
-        /* Wait for socket readability without holding s_mqtt_lock: a publisher
-         * is never queued behind an idle receive, and an IoT device wakes once
-         * per MQTT_IDLE_POLL_MS instead of every 200 ms. The connection lock
-         * keeps the transport alive under poll_read. With the default
-         * MQTT_IDLE_POLL_SLICE_MS=0 this is a single select per period, so a
-         * stop can wait up to one period (set a slice to bound it tighter at
-         * the cost of extra wake-ups). */
+        /* Wait without the MQTT lock. A local publish or stop can wake
+         * the same select that handles inbound traffic. */
         int remaining = (MQTT_IDLE_POLL_MS > 0U) ? (int)MQTT_IDLE_POLL_MS : 1000;
+        /* A panel command runs on another work queue. Poll briefly during
+         * its response window, without increasing the idle wake rate. */
+        if (awaiting_reply && remaining > 50) {
+            remaining = 50;
+        }
         int ready = OPRT_RESOURCE_NOT_READY;
         bool polled = false;
 
         __conn_lock();
         if (__link_state_get(context) == MQTT_LINK_CONNECTED && context->network != NULL) {
             polled = true;
-            ready = 0;
-            while (remaining > 0) {
-                if (__poll_abort_get(context)) {
-                    ready = OPRT_RESOURCE_NOT_READY;
-                    break;
-                }
-                int slice_max = (MQTT_IDLE_POLL_SLICE_MS > 0U) ? (int)MQTT_IDLE_POLL_SLICE_MS : remaining;
-                int slice = (remaining > slice_max) ? slice_max : remaining;
-
-                ready = tuya_transporter_poll_read(context->network, slice);
-                if (ready != 0) {
-                    break;
-                }
-                remaining -= slice;
-            }
+            ready = mqtt_idle_poll(context, remaining, &woken);
         }
         __conn_unlock();
 
@@ -909,34 +1041,58 @@ mqtt_client_status_t mqtt_client_yield(void *client)
          * keepalive can send PINGREQ; ready > 0 means data is waiting. */
     }
 
-    /* The ProcessLoop of coreMQTT v5.0.2 has no timeout parameter: receive
-     * timeout is controlled by transport recv */
+    /* ProcessLoop consumes at most one MQTT packet. Drain a bounded burst
+     * before the next potentially slow write. The idle poll above does not
+     * count against the receive budget. */
     t0 = core_system_get_millisecond();
-    __mqtt_lock();
-    if (__link_state_get(context) != MQTT_LINK_CONNECTED) {
+    for (unsigned pass = 0; pass < MQTT_RX_BATCH_MAX; ++pass) {
+        __mqtt_lock();
+        if (__link_state_get(context) != MQTT_LINK_CONNECTED || __poll_abort_get(context) ||
+            (pass && core_system_get_millisecond() - t0 >= MQTT_RX_BATCH_MS)) {
+            __mqtt_unlock();
+            break;
+        }
+
+        /* ProcessLoop calls recv even for buffered packets. Keep that read
+         * short when draining or waking for an outbound publish, while
+         * still servicing simultaneous inbound traffic and keepalive. */
+        context->read_timeout_override_ms = (pass || woken) ? MQTT_RX_PROBE_MS : (int)MQTT_READ_AFTER_ACTIVITY_MS;
+        mqtt_status = MQTT_ProcessLoop(&context->mqclient);
+        if (mqtt_status != MQTTSuccess && mqtt_status != MQTTNoDataAvailable && mqtt_status != MQTTNeedMoreBytes) {
+            __mqtt_unlock();
+            log_error("MQTT_ProcessLoop returned with status = %s.", MQTT_Status_strerror(mqtt_status));
+            (void)__mqtt_client_disconnect(context, false);
+            __client_unref(context);
+            return MQTT_STATUS_NETWORK_TIMEOUT;
+        }
+        /* Only a successful pass may leave a complete packet in coreMQTT.
+         * A partial packet needs more bytes from TLS or the socket. */
+        bool buffered = mqtt_status == MQTTSuccess && context->mqclient.index > 0;
+        bool active = buffered || mqtt_status == MQTTNeedMoreBytes ||
+                      __atomic_load_n(&context->io_activity, __ATOMIC_ACQUIRE);
+        if (!active || pass + 1 == MQTT_RX_BATCH_MAX || __poll_abort_get(context) ||
+            __link_state_get(context) != MQTT_LINK_CONNECTED || core_system_get_millisecond() - t0 >= MQTT_RX_BATCH_MS) {
+            __mqtt_unlock();
+            break;
+        }
+        buffered = buffered || mqtt_tls_pending(context);
         __mqtt_unlock();
-        __client_unref(context);
-        return MQTT_STATUS_SUCCESS;
+
+        if (!buffered) {
+            int ready = mqtt_rx_probe(context);
+            if (ready < 0 && !__poll_abort_get(context)) {
+                log_error("mqtt receive poll failed: %d", ready);
+                (void)__mqtt_client_disconnect(context, false);
+                __client_unref(context);
+                return MQTT_STATUS_NETWORK_TIMEOUT;
+            }
+            if (ready <= 0) {
+                break;
+            }
+        }
     }
-    /* Use a short read for the ProcessLoop that follows the poll or drains
-     * buffered data: the long wait (if any) already happened in the poll, so
-     * this read only finishes a record already on the wire. It also keeps the
-     * MQTT lock hold short enough that a publisher never waits 200 ms behind
-     * an idle keepalive cycle. */
-    context->read_timeout_override_ms = (int)MQTT_READ_AFTER_ACTIVITY_MS;
-    mqtt_status = MQTT_ProcessLoop(&context->mqclient);
-    __mqtt_unlock();
     if (core_system_get_millisecond() - t0 >= 500ULL) {
         PR_WARN("mqtt processloop took %ums", (unsigned)(core_system_get_millisecond() - t0));
-    }
-    /* A partial packet at the end of a read returns MQTTNeedMoreBytes; that is
-     * not a failure. (MQTTNoDataAvailable is already mapped to success by
-     * receiveSingleIteration; kept here for clarity/older cores.) */
-    if (mqtt_status != MQTTSuccess && mqtt_status != MQTTNoDataAvailable && mqtt_status != MQTTNeedMoreBytes) {
-        log_error("MQTT_ProcessLoop returned with status = %s.", MQTT_Status_strerror(mqtt_status));
-        (void)__mqtt_client_disconnect(context, false);
-        __client_unref(context);
-        return MQTT_STATUS_NETWORK_TIMEOUT;
     }
 
     /* Fairness for publishers during a burst of back-to-back packets: after

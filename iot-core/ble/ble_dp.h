@@ -31,7 +31,7 @@ extern "C" {
  * @param[in] dpin Pointer to the structure containing the DP data to be
  * reported.
  * @return Returns the status of the DP report operation.
- *     - 0: Success
+ *     - 0: The serialized payload was queued for the current BLE session.
  *     - Other values: Error codes
  */
 int tuya_ble_dp_report(dp_rept_in_t *dpin);

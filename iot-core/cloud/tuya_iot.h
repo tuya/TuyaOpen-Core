@@ -227,6 +227,7 @@ struct tuya_iot_client_handle {
     tuya_token_get_t token_get;
     tuya_binding_info_t *binding;
     TIMER_ID check_upgrade_timer;
+    DELAYED_WORK_HANDLE dp_sync_work;
     uint8_t status;
     uint8_t state;
     uint8_t nextstate;
@@ -298,7 +299,7 @@ int tuya_iot_yield(tuya_iot_client_t *client);
  *
  * @param client - The Tuya client context.
  * @param dps - DP JSON format e.g: "{"101":true}"
- * @return int - OPRT_OK successful or error code.
+ * @return OPRT_OK means queued, not delivered. Rejections return an error.
  */
 int tuya_iot_dp_report_json(tuya_iot_client_t *client, const char *dps);
 
@@ -308,7 +309,7 @@ int tuya_iot_dp_report_json(tuya_iot_client_t *client, const char *dps);
  * @param client - The Tuya client context.
  * @param dps - DP JSON format e.g: "{"101":true}"
  * @param time - time e.g: "{"101":1612324744}"
- * @return int - OPRT_OK successful or error code.
+ * @return OPRT_OK means queued, not delivered. Rejections return an error.
  */
 int tuya_iot_dp_report_json_with_time(tuya_iot_client_t *client, const char *dps, const char *time);
 
@@ -318,10 +319,11 @@ int tuya_iot_dp_report_json_with_time(tuya_iot_client_t *client, const char *dps
  * @param client - The Tuya client context.
  * @param dps - DP JSON format e.g: "{"101":true}".
  * @param time - time e.g: "{"101":1612324744}" or NULL.
- * @param cb - report result callback, result: OPRT_OK or OPRT_TIMEOUT.
- * @param user_data - user context data.
+ * @param cb Optional QoS 1 completion callback (ACK, timeout or cancellation).
+ *           No callback on rejection. Without a callback, enqueue at QoS 0.
+ * @param user_data Must stay valid until the completion callback runs.
  * @param timeout_ms - timeout setting uint ms.
- * @return int - OPRT_OK successful or error code.
+ * @return OPRT_OK means queued, not delivered. Rejections return an error.
  */
 int tuya_iot_dp_report_json_async(tuya_iot_client_t *client, const char *dps, const char *time, tuya_dp_notify_cb_t cb,
                                   void *user_data, int timeout_ms);
@@ -332,10 +334,11 @@ int tuya_iot_dp_report_json_async(tuya_iot_client_t *client, const char *dps, co
  * @param client - The Tuya client context.
  * @param dps - DP JSON format e.g: "{"101":true}".
  * @param time - time e.g: "{"101":1612324744}" or NULL.
- * @param cb - report result callback, result: OPRT_OK or OPRT_TIMEOUT.
- * @param user_data - user context data.
+ * @param cb Optional QoS 1 completion callback (ACK, timeout or cancellation).
+ *           No callback on rejection. Without a callback, enqueue at QoS 0.
+ * @param user_data Must stay valid until the completion callback runs.
  * @param timeout_ms - timeout setting uint ms.
- * @return int - OPRT_OK successful or error code.
+ * @return OPRT_OK means queued, not delivered. Rejections return an error.
  */
 int tuya_iot_dp_report_json_with_notify(tuya_iot_client_t *client, const char *dps, const char *time,
                                         tuya_dp_notify_cb_t cb, void *user_data, int timeout_ms);

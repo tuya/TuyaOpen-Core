@@ -119,6 +119,9 @@ int tuya_ble_send(uint16_t type, uint32_t ack_sn, uint8_t *data, uint32_t len);
  */
 int tuya_ble_send_packet(ble_packet_t *packet);
 
+/** Queue a serialized DP payload. Ownership transfers on OPRT_OK only. */
+int tuya_ble_dp_enqueue(uint16_t type, uint8_t *data, uint32_t len);
+
 /**
  * @brief Enables or disables debug log output for Tuya BLE.
  *

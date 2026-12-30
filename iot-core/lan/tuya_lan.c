@@ -41,6 +41,7 @@
 
 #include "tuya_cloud_types.h"
 #include "core_api.h"
+#include "tuya_queue.h"
 #include "core_event.h"
 #include "tuya_protocol.h"
 #include "cipher_wrapper.h"
@@ -105,7 +106,6 @@ typedef struct {
     int fd_num;
     lan_session_t *session;
     MUTEX_HANDLE mutex;
-    MUTEX_HANDLE tcp_mutex;
 
     int udp_serv_fd;
     int udp_client_fd; // udp socket fd
@@ -129,6 +129,41 @@ static lan_cfg_t s_lan_cfg = {.client_num = CLIENT_LMT,
                               .bufsize = RECV_BUF_LMT,
                               .heart_timeout = HEART_BEAT_TIMEOUT,
                               .allow_no_session_key_num = ALLOW_NO_KEY_NUM};
+
+#define LAN_DP_QUEUE_SIZE 16
+
+/* The socket loop owns delivery. Producers must not take lan->mutex: it
+ * covers socket writes and retry sleeps. Keep this small guard across restarts
+ * so a late submission can safely observe a closed queue. */
+static MUTEX_HANDLE s_dp_lock;
+static TUYA_QUEUE_HANDLE s_dp_queue;
+static int s_dp_clients;
+static bool s_dp_sending;
+
+static void lan_dp_discard_locked(void)
+{
+    char *data;
+    while (s_dp_queue && tuya_queue_output(s_dp_queue, &data) == OPRT_OK) {
+        core_free(data);
+    }
+}
+
+/* Update on session transitions, never on the reporting path. */
+static void lan_dp_clients_update(lan_mgr_t *lan)
+{
+    int clients = 0;
+    for (int i = 0; i < lan->cfg->client_num; ++i) {
+        if (lan->session[i].active && !lan->session[i].fault) {
+            ++clients;
+        }
+    }
+    core_mutex_lock(s_dp_lock);
+    s_dp_clients = s_dp_queue ? clients : 0;
+    if (!clients) {
+        lan_dp_discard_locked();
+    }
+    core_mutex_unlock(s_dp_lock);
+}
 
 static lan_mgr_t *lan_mgr_get(void)
 {
@@ -159,6 +194,7 @@ static void lan_session_close(lan_session_t *session)
         tuya_unreg_lan_sock(session->fd);
         lan_session_free(session);
         lan->fd_num--;
+        lan_dp_clients_update(lan);
     }
     core_mutex_unlock(lan->mutex);
 }
@@ -187,6 +223,7 @@ static void lan_sesison_add(int socket, TIME_T time)
         lan->session[i].time = time;
         lan->session[i].sequence_out = uni_random_range(0xFFFF);
         lan->fd_num++;
+        lan_dp_clients_update(lan);
         break;
     }
     core_mutex_unlock(lan->mutex);
@@ -206,6 +243,7 @@ static void lan_session_fault_set(lan_session_t *session)
     }
     PR_DEBUG("set socket fault %d", session->fd);
     session->fault = true;
+    lan_dp_clients_update(lan);
 }
 
 static void lan_session_close_all(void)
@@ -236,6 +274,7 @@ static void lan_session_close_all(void)
         }
     }
     lan->fd_num = 0;
+    lan_dp_clients_update(lan);
     core_mutex_unlock(lan->mutex);
 }
 
@@ -415,40 +454,6 @@ __exit:
     }
 
     return ret;
-}
-
-static int lan_get_valid_socket_num(lan_mgr_t *lan)
-{
-    if (NULL == lan) {
-        return 0;
-    }
-
-    int num = 0;
-
-    core_mutex_lock(lan->mutex);
-    num = lan->fd_num;
-    if (0 == num) {
-        core_mutex_unlock(lan->mutex);
-        return 0;
-    }
-
-    int i, fault_cnt = 0;
-    for (i = 0; i < lan->cfg->client_num; i++) {
-        if (lan->session[i].active) {
-            if (lan->session[i].fault == true) {
-                fault_cnt++;
-            }
-        }
-    }
-    core_mutex_unlock(lan->mutex);
-
-    if (fault_cnt >= num) {
-        PR_TRACE("socket all falult:%d ", num);
-        return 0;
-    }
-
-    PR_TRACE("socketNum:%d ", num - fault_cnt);
-    return (num - fault_cnt);
 }
 
 static int lan_send(lan_session_t *session, uint32_t fr_num, uint32_t fr_type, uint32_t ret_code, uint8_t *data,
@@ -712,19 +717,7 @@ static void lan_make_udp_packets(uint8_t **out, int *p_olen)
     *out = send_buf;
 }
 
-/**
- * @brief Reports a data point (DP) value over the local area network (LAN).
- *
- * This function is used to report a data point value over the local area
- * network (LAN).
- *
- * @param dpstr The string representation of the data point value to be
- * reported.
- * @return Returns an integer value indicating the success or failure of the
- * operation. A return value of 0 indicates success, while a non-zero value
- * indicates failure.
- */
-int tuya_lan_dp_report(char *dpstr)
+static int lan_dp_send(char *dpstr)
 {
     lan_mgr_t *lan = lan_mgr_get();
 
@@ -748,18 +741,69 @@ int tuya_lan_dp_report(char *dpstr)
 
     lan_session_t *session = lan_sessions_get();
     int i = 0;
+    int result = OPRT_OK;
 
     for (i = 0; i < lan->cfg->client_num; i++) {
         if (session[i].active && session[i].fault == false && session[i].secret_key[0] != '\0') {
             op_ret = lan_send(&session[i], 0, FRM_TP_STAT_REPORT, 0, out, out_len, false);
             if (OPRT_OK != op_ret) {
+                result = op_ret;
                 PR_ERR("tcp_send op_ret:%d", op_ret);
             }
         }
     }
     core_free(out);
 
-    return OPRT_OK;
+    return result;
+}
+
+int tuya_lan_dp_report(char *dpstr)
+{
+    if (!dpstr || !s_dp_lock) {
+        return OPRT_INVALID_PARM;
+    }
+    size_t len = strlen(dpstr) + 1;
+    char *copy = core_malloc(len);
+    if (!copy) {
+        return OPRT_MALLOC_FAILED;
+    }
+    memcpy(copy, dpstr, len);
+
+    core_mutex_lock(s_dp_lock);
+    int ret = (s_dp_queue && s_dp_clients) ? tuya_queue_input(s_dp_queue, &copy) : OPRT_COM_ERROR;
+    core_mutex_unlock(s_dp_lock);
+    if (ret != OPRT_OK) {
+        core_free(copy);
+    }
+    return ret;
+}
+
+void tuya_lan_dp_report_flush(void)
+{
+    if (!s_dp_lock) {
+        return;
+    }
+    /* A continuous producer must not starve socket reads. */
+    for (int i = 0; i < LAN_DP_QUEUE_SIZE; ++i) {
+        char *data = NULL;
+        core_mutex_lock(s_dp_lock);
+        if (s_dp_queue) {
+            tuya_queue_output(s_dp_queue, &data);
+            s_dp_sending = (data != NULL);
+        }
+        core_mutex_unlock(s_dp_lock);
+        if (!data) {
+            break;
+        }
+        int ret = lan_dp_send(data);
+        core_mutex_lock(s_dp_lock);
+        s_dp_sending = false;
+        core_mutex_unlock(s_dp_lock);
+        if (ret != OPRT_OK) {
+            PR_WARN("LAN DP send failed: %d", ret);
+        }
+        core_free(data);
+    }
 }
 
 static void lan_protocol_process(lan_mgr_t *lan, lan_session_t *session, lpv35_frame_object_t *frame)
@@ -1386,6 +1430,18 @@ int tuya_lan_init(tuya_iot_client_t *iot_client)
     // INIT_LIST_HEAD(&s_lan_mgr->lan_ext_proto);
 
     int op_ret;
+    if (!s_dp_lock) {
+        op_ret = core_mutex_create_init(&s_dp_lock);
+        if (op_ret != OPRT_OK) {
+            goto __exit;
+        }
+    }
+    core_mutex_lock(s_dp_lock);
+    op_ret = tuya_queue_create(LAN_DP_QUEUE_SIZE, sizeof(char *), &s_dp_queue);
+    core_mutex_unlock(s_dp_lock);
+    if (op_ret != OPRT_OK) {
+        goto __exit;
+    }
     op_ret = tuya_sock_loop_init();
     if (OPRT_OK != op_ret) {
         goto __exit;
@@ -1394,14 +1450,11 @@ int tuya_lan_init(tuya_iot_client_t *iot_client)
     if (OPRT_OK != op_ret) {
         goto __exit;
     }
-    op_ret = core_mutex_create_init(&s_lan_mgr->tcp_mutex);
-    if (OPRT_OK != op_ret) {
-        goto __exit;
-    }
 
     uint32_t client_len = sizeof(lan_session_t) * s_lan_mgr->cfg->client_num;
     s_lan_mgr->session = core_malloc(client_len);
     if (NULL == s_lan_mgr->session) {
+        op_ret = OPRT_MALLOC_FAILED;
         goto __exit;
     }
     memset(s_lan_mgr->session, 0, client_len);
@@ -1439,8 +1492,25 @@ int tuya_lan_exit(void)
     if (s_lan_mgr == NULL) {
         return OPRT_OK;
     }
-    lan_session_close_all();
+    /* Normal shutdown runs here on the socket loop, after the last flush. */
+    if (s_dp_lock) {
+        core_mutex_lock(s_dp_lock);
+        s_dp_clients = 0;
+        lan_dp_discard_locked();
+        if (s_dp_queue) {
+            tuya_queue_release(s_dp_queue);
+            s_dp_queue = NULL;
+        }
+        /* An external exit must not free the session during a socket write. */
+        while (s_dp_sending) {
+            core_mutex_unlock(s_dp_lock);
+            core_system_sleep(1);
+            core_mutex_lock(s_dp_lock);
+        }
+        core_mutex_unlock(s_dp_lock);
+    }
     if (s_lan_mgr->session) {
+        lan_session_close_all();
         core_free(s_lan_mgr->session);
         s_lan_mgr->session = NULL;
     }
@@ -1448,8 +1518,9 @@ int tuya_lan_exit(void)
         core_net_close(s_lan_mgr->udp_client_fd);
         s_lan_mgr->udp_client_fd = -1;
     }
-    core_mutex_release(s_lan_mgr->mutex);
-    core_mutex_release(s_lan_mgr->tcp_mutex);
+    if (s_lan_mgr->mutex) {
+        core_mutex_release(s_lan_mgr->mutex);
+    }
     core_free(s_lan_mgr);
     s_lan_mgr = NULL;
 
@@ -1565,7 +1636,13 @@ int tuya_lan_data_report(uint32_t fr_type, uint32_t ret_code, uint8_t *data, uin
  */
 int tuya_lan_get_connect_client_num(void)
 {
-    return lan_get_valid_socket_num(lan_mgr_get());
+    if (!s_dp_lock) {
+        return 0;
+    }
+    core_mutex_lock(s_dp_lock);
+    int num = s_dp_clients;
+    core_mutex_unlock(s_dp_lock);
+    return num;
 }
 
 /**
