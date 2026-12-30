@@ -29,4 +29,6 @@
 #define OS_MALLOC(size)       core_malloc(size)
 #define OS_FREE(ptr)          core_free(ptr)
 
+UINT_T tuya_ai_basic_get_payload_offset(CONST CHAR_T *data, UINT_T attr_end);
+
 #endif
