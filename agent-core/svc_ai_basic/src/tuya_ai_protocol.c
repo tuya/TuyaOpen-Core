@@ -87,6 +87,7 @@ typedef struct {
     AI_FRAG_FLAG frag_flag;
     UINT_T offset;
     UINT_T total_len; /* Includes first-fragment metadata, excludes allocation slack. */
+    UINT_T payload_offset;
     CHAR_T *data;
 } AI_RECV_FRAG_MNG_T;
 typedef struct {
@@ -1652,7 +1653,7 @@ STATIC BOOL_T __ai_basic_get_frag_flag()
 }
 
 /* The first fragment includes metadata before the bytes counted by origin_len. */
-STATIC BOOL_T __ai_get_frag_total_len(CONST CHAR_T *buf, UINT_T len, UINT_T *total_len)
+STATIC BOOL_T __ai_parse_frag_start(CONST CHAR_T *buf, UINT_T len, AI_RECV_FRAG_MNG_T *frag)
 {
     UINT_T offset = SIZEOF(AI_PAYLOAD_HEAD_T);
     UINT_T origin_len = 0;
@@ -1716,8 +1717,22 @@ STATIC BOOL_T __ai_get_frag_total_len(CONST CHAR_T *buf, UINT_T len, UINT_T *tot
         PR_ERR("origin len error, origin:%u, first:%u", origin_len, len - offset);
         return FALSE;
     }
-    *total_len = offset + origin_len;
+    frag->payload_offset = offset;
+    frag->total_len = offset + origin_len;
     return TRUE;
+}
+
+UINT_T tuya_ai_basic_get_payload_offset(CONST CHAR_T *data, UINT_T attr_end)
+{
+    /* Reassembly returns NO_FRAG, but the first fragment may have a separate V2 length field. */
+    if (ai_basic_proto && data == ai_basic_proto->recv_frag_mng.data) {
+        return ai_basic_proto->recv_frag_mng.payload_offset;
+    }
+#if defined(AI_VERSION) && (0x01 == AI_VERSION)
+    return attr_end + SIZEOF(UINT_T);
+#else
+    return attr_end;
+#endif
 }
 
 OPERATE_RET tuya_ai_basic_pkt_read(CHAR_T **out, UINT_T *out_len, AI_FRAG_FLAG *out_frag)
@@ -1848,7 +1863,7 @@ OPERATE_RET tuya_ai_basic_pkt_read(CHAR_T **out, UINT_T *out_len, AI_FRAG_FLAG *
                 goto EXIT;
             }
             if (current_frag_flag == AI_PACKET_FRAG_START) {
-                if (!__ai_get_frag_total_len(decrypt_buf, (UINT_T)decrypt_len, &frag->total_len)) {
+                if (!__ai_parse_frag_start(decrypt_buf, (UINT_T)decrypt_len, frag)) {
                     PR_ERR("invalid first fragment, len:%u", (UINT_T)decrypt_len);
                     goto EXIT;
                 }
