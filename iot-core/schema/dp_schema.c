@@ -620,7 +620,9 @@ static bool dp_rept_update(dp_rept_type_t rept_type, dp_obj_t *dp, dp_node_t *dp
         }
         case PROP_STR: {
             core_mutex_lock(dpnode->prop.prop_str.dp_str_mutex);
-            PR_DEBUG("dp<%d> str: %s, new: %s", dpnode->desc.id, dpnode->prop.prop_str.value, dp->value.dp_str);
+            PR_DEBUG("dp<%d> str: %s, new: %s", dpnode->desc.id,
+                     dpnode->prop.prop_str.value ? dpnode->prop.prop_str.value : "(null)",
+                     dp->value.dp_str ? dp->value.dp_str : "(null)");
             if ((NULL == dpnode->prop.prop_str.value) ||
                 (strlen(dpnode->prop.prop_str.value) != strlen(dp->value.dp_str)) ||
                 strcmp(dpnode->prop.prop_str.value, dp->value.dp_str)) {
