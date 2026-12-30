@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 /* Only the LAN data path uses these stubs. The MQTT wake test uses real sockets. */
 #define core_net_send      lan_test_send
@@ -19,6 +21,7 @@
 #include "tuya_iot.c"
 #include "dp_schema.c"
 #include "tuya_lan.c"
+#include "lan_sock.c"
 #include "ble_mgr.c"
 
 static tuya_iot_client_t client;
@@ -38,7 +41,12 @@ void *core_calloc(size_t n, size_t size) { return calloc(n, size); }
 void core_free(void *ptr) { free(ptr); }
 SYS_TIME_T core_system_get_millisecond(void) { return now; }
 TIME_T core_time_get_posix(void) { return 12345; }
-void core_system_sleep(uint32_t ms) {}
+static unsigned slept_ms;
+void core_system_sleep(uint32_t ms)
+{
+    slept_ms += ms;
+    now += ms;
+}
 void core_log_hex_dump(CORE_LOG_LEVEL_E level, const char *file, int line, const char *title, uint8_t width,
                        uint8_t *buf, uint16_t size) {}
 int core_log_print_secure(BOOL_T constant, CORE_LOG_LEVEL_E level, const char *file, int line, const char *fmt, ...)
@@ -107,8 +115,8 @@ static bool fail_write;
 static bool stall_write;
 static bool stall_pack;
 static pthread_barrier_t entered, resume;
-static char sent[64][192];
-static uint8_t qos_log[64];
+static char sent[96][192];
+static uint8_t qos_log[96];
 
 int tuya_pack_protocol_data(DP_CMD_TYPE_E cmd, const char *src, uint32_t pro, uint8_t *key, char **out, uint32_t *len)
 {
@@ -140,7 +148,7 @@ uint16_t mqtt_client_publish(void *handle, const char *topic, const uint8_t *dat
     if (fail_write) {
         return 0;
     }
-    assert(writes < 64 && len < sizeof(sent[0]));
+    assert(writes < 96 && len < sizeof(sent[0]));
     memcpy(sent[writes], data, len);
     sent[writes][len] = 0;
     qos_log[writes] = qos;
@@ -155,13 +163,46 @@ int lpv35_frame_serialize(const uint8_t *key, int keylen, const lpv35_frame_obje
     *len = in->data_len;
     return OPRT_OK;
 }
+static int slow_attempts;
+static TUYA_ERRNO send_error;
+static unsigned short_write;
+static uint8_t slow_bytes[4096];
+static size_t slow_len, fast_len;
+static uint8_t fast_bytes[4096];
+static int live_fd = -1;
+static unsigned live_reads;
+
 TUYA_ERRNO core_net_send(int fd, const void *buf, uint32_t n)
 {
-    assert(n > 0 && fd == 7);
+    assert(n > 0);
+    if (fd == live_fd) {
+        int rc = send(fd, buf, n, 0);
+        if (rc < 0) {
+            assert(errno == EAGAIN || errno == EWOULDBLOCK);
+            send_error = UNW_EAGAIN;
+        }
+        return rc;
+    }
+    if (fd == 8) {
+        ++slow_attempts;
+        if (send_error) {
+            return -1;
+        }
+        if (short_write && n > short_write) {
+            n = short_write;
+        }
+        assert(slow_len + n <= sizeof(slow_bytes));
+        memcpy(slow_bytes + slow_len, buf, n);
+        slow_len += n;
+        return n;
+    }
+    assert(fd == 7 && fast_len + n <= sizeof(fast_bytes));
+    memcpy(fast_bytes + fast_len, buf, n);
+    fast_len += n;
     ++lan_writes;
     return n;
 }
-TUYA_ERRNO core_net_get_errno(void) { abort(); }
+TUYA_ERRNO core_net_get_errno(void) { return send_error; }
 
 int uni_random_bytes(unsigned char *out, size_t len) { return 0; }
 uint8_t tuya_ble_encryption(ble_crypto_param_t *p, uint8_t mode, uint8_t *iv, uint8_t *in, uint32_t len,
@@ -202,11 +243,13 @@ static void report_raw(void)
 
 void tuya_iot_dp_sync_process(void *data);
 static unsigned int callbacks;
+static SYS_TIME_T callback_time;
 static void notify(int result, void *arg)
 {
     assert(result == *(int *)arg);
     assert(!pthread_mutex_trylock((pthread_mutex_t *)client.mqctx.publish_mutex));
     core_mutex_unlock(client.mqctx.publish_mutex);
+    callback_time = now;
     ++callbacks;
 }
 
@@ -345,7 +388,9 @@ static void test_mqtt(dp_schema_t *schema)
     write_ms = 500;
     int before_slow = writes;
     for (int i = 0; i < 10; ++i) {
-        assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &success, 5000));
+        /* The last write ends exactly at the exclusive deadline. */
+        int *expected = i == 9 ? &timeout : &success;
+        assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, expected, 5000));
     }
     for (int i = 1; i <= 10; ++i) {
         mqtt_publish_drain(mq);
@@ -493,6 +538,176 @@ static void test_sync_order(dp_schema_t *schema)
     puts("PASS DP sync: racing snapshot rejected, unrelated field recovered, unreported command excluded");
 }
 
+static void test_publish_deadlines(void)
+{
+    tuya_mqtt_context_t *mq = &client.mqctx;
+    const char *json = "{\"1\":true}";
+    int timeout = OPRT_TIMEOUT, success = OPRT_OK;
+    unsigned before = callbacks;
+    mq->is_connected = true;
+    fail_write = true;
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &success, 5000));
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &timeout, 50));
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, NULL, NULL, 40));
+    assert(mqtt_publish_drain(mq) == now + 40);
+    now += 49;
+    assert(mqtt_publish_drain(mq) == now + 1);
+    assert(callbacks == before && mq->publish_count == 2);
+    ++now;
+    mqtt_publish_drain(mq);
+    assert(callbacks == before + 1 && mq->publish_count == 1);
+    fail_write = false;
+    mqtt_publish_drain(mq);
+    mqtt_client_puback_cb(NULL, writes, mq);
+    assert(callbacks == before + 2 && !mq->publish_count);
+
+    /* An ACK just before the deadline still succeeds. */
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &success, 50));
+    mqtt_publish_drain(mq);
+    now += 49;
+    mqtt_client_puback_cb(NULL, writes, mq);
+    assert(callbacks == before + 3 && !mq->publish_count);
+    before = callbacks;
+
+    /* A late ACK and the next drain must agree on expiry and complete once. */
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &timeout, 50));
+    mqtt_publish_drain(mq);
+    now += 50;
+    mqtt_client_puback_cb(NULL, writes, mq);
+    mqtt_client_puback_cb(NULL, writes, mq);
+    mqtt_publish_drain(mq);
+    assert(callbacks == before + 1 && !mq->publish_count);
+    /* One slow write crosses its own deadline. The late ACK is harmless. */
+    write_ms = 60;
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &timeout, 50));
+    mqtt_publish_drain(mq);
+    write_ms = 0;
+    assert(callbacks == before + 2 && !mq->publish_count);
+    mqtt_client_puback_cb(NULL, writes, mq);
+
+    assert(!tuya_iot_dp_report_json_async(&client, json, NULL, notify, &timeout, 37));
+    mq->is_connected = false;
+    SYS_TIME_T start = now;
+    mqtt_reconnect_wait(mq, 450);
+    assert(now == start + 450 && callback_time == start + 37);
+    assert(callbacks == before + 3 && !mq->publish_count);
+    puts("PASS MQTT deadlines: blocked head, QoS 0, late ACK, slow write and reconnect backoff");
+}
+
+static void read_command(int fd)
+{
+    char c;
+    assert(recv(fd, &c, 1, MSG_DONTWAIT) == 1 && c == 'c');
+    assert(tuya_lan_tx_poll(fd, false)); /* New input precedes the pending write. */
+    ++live_reads;
+}
+
+static void test_lan_select(lan_session_t *session)
+{
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    session->fd = live_fd = pair[0];
+    assert(!core_net_set_block(live_fd, false));
+    sloop_sock_t readers[LAN_UDP_READER_CNT + CLIENT_LMT] = {0};
+    LAN_SLOOP_S loop = {.readers = readers};
+    g_sloop = &loop;
+    for (unsigned i = 0; i < __ty_sock_get_reader_num(); ++i) {
+        readers[i].sock = -1;
+    }
+    readers[0].sock = live_fd;
+    readers[0].read = read_command;
+
+    char buf[4096] = {0};
+    while (send(live_fd, buf, sizeof(buf), 0) > 0) {}
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    assert(!lan_send(session, 0, FRM_TP_HB, 0, (uint8_t *)"x", 1, false));
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) {
+            while (recv(pair[1], buf, sizeof(buf), MSG_DONTWAIT) > 0) {}
+        }
+        assert(send(pair[1], "c", 1, 0) == 1);
+        TUYA_FD_SET_T r, w, e;
+        core_net_fd_zero(&r);
+        core_net_fd_zero(&w);
+        core_net_fd_zero(&e);
+        __sock_table_set_fds(&r, &w, &e);
+        assert(core_net_fd_isset(live_fd, &w));
+        assert(core_net_select(live_fd + 1, &r, &w, &e, 100) > 0);
+        assert(!!core_net_fd_isset(live_fd, &w) == i);
+        __sock_dispatch(&r, &w, &e);
+        assert(live_reads == i + 1 && tuya_lan_tx_poll(live_fd, false) == !i);
+    }
+    assert(recv(pair[1], buf, sizeof(buf), MSG_DONTWAIT) == sizeof(lpv35_plaintext_data_t) + 1);
+    assert(buf[sizeof(lpv35_plaintext_data_t)] == 'x');
+    close(pair[0]);
+    close(pair[1]);
+    g_sloop = NULL;
+    live_fd = -1;
+    lan_session_free(session);
+}
+
+static void test_lan_backpressure(void)
+{
+    lan_session_t sessions[] = {{.active = true, .fd = 8, .secret_key = {1}},
+                                {.active = true, .fd = 7, .secret_key = {1}}};
+    lan_cfg_t cfg = {.client_num = 2};
+    lan_mgr_t lan = {.fd_num = 2, .session = sessions, .cfg = &cfg, .iot_client = &client};
+    s_lan_mgr = &lan;
+    core_mutex_create_init(&lan.mutex);
+    core_mutex_create_init(&s_dp_lock);
+    assert(!tuya_queue_create(LAN_DP_QUEUE_SIZE, sizeof(char *), &s_dp_queue));
+    lan_dp_clients_update(&lan);
+    lan_writes = 0;
+    fast_len = 0;
+    for (int i = 0; i < LAN_DP_QUEUE_SIZE; ++i) {
+        assert(!report_switch(i % 2));
+    }
+    unsigned before = slept_ms;
+    send_error = UNW_EAGAIN;
+    assert(tuya_lan_dp_report_flush());
+    assert(slept_ms == before && slow_attempts == 1 && !sessions[0].fault);
+    while (tuya_lan_dp_report_flush()) {}
+    assert(lan_writes == LAN_DP_QUEUE_SIZE && slow_attempts == 1);
+    assert(tuya_lan_tx_poll(8, false) && !tuya_lan_tx_poll(7, false));
+    send_error = UNW_EINTR;
+    assert(tuya_lan_tx_poll(8, true));
+    send_error = 0;
+    short_write = 3;
+    assert(tuya_lan_tx_poll(8, true) && slow_len == 3);
+    for (int i = 0; i < 2; ++i) {
+        assert(!lan_send(&sessions[i], 0, FRM_TP_HB, 0, NULL, 0, false));
+    }
+    short_write = 0;
+    for (int i = 0; i < LAN_DP_QUEUE_SIZE && tuya_lan_tx_poll(8, true); ++i) {}
+    assert(!tuya_lan_tx_poll(8, false) && !sessions[0].tx_bytes);
+    assert(slow_len == fast_len && !memcmp(slow_bytes, fast_bytes, fast_len));
+    assert(sessions[0].sequence_out == sessions[1].sequence_out && slept_ms == before);
+
+    /* Only the peer that exhausts its backlog is disconnected. */
+    send_error = UNW_EAGAIN;
+    uint8_t payload[2048] = {0};
+    for (int i = 0; i < 3; ++i) {
+        assert(!lan_send(sessions, 0, FRM_TP_STAT_REPORT, 0, payload, sizeof(payload), false));
+    }
+    assert(lan_send(sessions, 0, FRM_TP_STAT_REPORT, 0, payload, sizeof(payload), false) == OPRT_EXCEED_UPPER_LIMIT);
+    assert(sessions[0].fault && !sessions[0].tx_head && !sessions[0].tx_bytes && s_dp_clients == 1);
+    lan_session_free(sessions);
+    sessions[0].fd = 8;
+    sessions[0].active = true;
+    assert(!lan_send(sessions, 0, FRM_TP_HB, 0, NULL, 0, false) && sessions[0].tx_head);
+    lan_session_free(sessions);
+    assert(sessions[0].fd == -1 && !sessions[0].tx_head && !sessions[0].tx_bytes);
+    test_lan_select(&sessions[1]);
+    send_error = 0;
+    tuya_queue_release(s_dp_queue);
+    s_dp_queue = NULL;
+    s_lan_mgr = NULL;
+    core_mutex_release(lan.mutex);
+    core_mutex_release(s_dp_lock);
+    s_dp_lock = NULL;
+    puts("PASS LAN: slow peer isolation, ordered short writes, capacity and full-duplex select");
+}
+
 static void test_lan(void)
 {
     lan_session_t session = {.active = true, .fd = 7, .secret_key = {1}};
@@ -511,7 +726,9 @@ static void test_lan(void)
     assert(report_switch(true) == OPRT_EXCEED_UPPER_LIMIT);
     assert(!lan_writes);
     core_mutex_unlock(lan.mutex);
-    tuya_lan_dp_report_flush();
+    assert(tuya_lan_dp_report_flush());
+    assert(lan_writes == LAN_TX_BATCH);
+    while (tuya_lan_dp_report_flush()) {}
     assert(lan_writes == LAN_DP_QUEUE_SIZE);
     report_raw();
     assert(lan_writes == LAN_DP_QUEUE_SIZE);
@@ -601,6 +818,8 @@ int main(void)
     test_sync_reconnect(schema);
     test_sync_order(schema);
     test_lan();
+    test_lan_backpressure();
+    test_publish_deadlines();
     test_ble();
     client.is_activated = false;
     tuya_iot_dp_sync_stop(&client);

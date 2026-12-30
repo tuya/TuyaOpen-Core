@@ -163,8 +163,10 @@ int tuya_lan_data_com_send(const int32_t socket, const uint32_t fr_num, const ui
 
 /** Queue a private copy for the LAN socket loop. Success means accepted. */
 int tuya_lan_dp_report(char *dpstr);
-/** Drain pending reports on the socket loop only. */
-void tuya_lan_dp_report_flush(void);
+/** Drain one batch on the socket thread. True if more reports are queued. */
+bool tuya_lan_dp_report_flush(void);
+/** Query pending writes or resume a writable peer on the socket thread. */
+bool tuya_lan_tx_poll(int fd, bool writable);
 
 /**
  * @brief judge if lan connect

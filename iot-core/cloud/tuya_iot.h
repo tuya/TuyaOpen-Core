@@ -322,7 +322,9 @@ int tuya_iot_dp_report_json_with_time(tuya_iot_client_t *client, const char *dps
  * @param cb Optional QoS 1 completion callback (ACK, timeout or cancellation).
  *           No callback on rejection. Without a callback, enqueue at QoS 0.
  * @param user_data Must stay valid until the completion callback runs.
- * @param timeout_ms - timeout setting uint ms.
+ * @param timeout_ms Time from submission to ACK in ms (default 5000 if nonpositive).
+ *                   ACKs at or after the deadline time out. An in-progress
+ *                   transport operation can delay callback dispatch.
  * @return OPRT_OK means queued, not delivered. Rejections return an error.
  */
 int tuya_iot_dp_report_json_async(tuya_iot_client_t *client, const char *dps, const char *time, tuya_dp_notify_cb_t cb,
@@ -337,7 +339,9 @@ int tuya_iot_dp_report_json_async(tuya_iot_client_t *client, const char *dps, co
  * @param cb Optional QoS 1 completion callback (ACK, timeout or cancellation).
  *           No callback on rejection. Without a callback, enqueue at QoS 0.
  * @param user_data Must stay valid until the completion callback runs.
- * @param timeout_ms - timeout setting uint ms.
+ * @param timeout_ms Time from submission to ACK in ms (default 5000 if nonpositive).
+ *                   ACKs at or after the deadline time out. An in-progress
+ *                   transport operation can delay callback dispatch.
  * @return OPRT_OK means queued, not delivered. Rejections return an error.
  */
 int tuya_iot_dp_report_json_with_notify(tuya_iot_client_t *client, const char *dps, const char *time,

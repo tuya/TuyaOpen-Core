@@ -18,7 +18,7 @@
 #define core_system_get_millisecond mqtt_test_clock
 #include "mqtt_client_wrapper.c"
 
-static unsigned polls, probes, bytes_sent, read_ms, acks, messages;
+static unsigned polls, poll_ms, probes, bytes_sent, read_ms, acks, messages;
 static bool tls_ready, poll_error, stop_on_ack;
 static uint8_t input[128];
 static size_t received, available, chunk = 4;
@@ -86,6 +86,7 @@ OPERATE_RET tuya_transporter_poll_read(tuya_transporter_t t, int timeout_ms)
         ++probes;
     } else {
         ++polls;
+        poll_ms += timeout_ms;
     }
     return poll_error ? -1 : received < available;
 }
@@ -143,6 +144,10 @@ static void test_idle_wake(mqtt_client_context_t *ctx)
     uint64_t start = monotonic_ms();
     assert(mqtt_client_yield(ctx) == MQTT_STATUS_SUCCESS);
     assert(monotonic_ms() - start >= MQTT_IDLE_POLL_MS - 10);
+    start = monotonic_ms();
+    assert(mqtt_client_yield_until(ctx, tick + 40) == MQTT_STATUS_SUCCESS);
+    uint64_t elapsed = monotonic_ms() - start;
+    assert(elapsed >= 30 && elapsed < 300);
 
     /* Work between drain and select must not cost another idle interval. */
     mqtt_client_wake(ctx);
@@ -240,14 +245,22 @@ void test_mqtt_window(void)
     /* No local descriptor: fall back to bounded transport slices. */
     assert(mqtt_client_yield(&ctx) == MQTT_STATUS_SUCCESS && polls == (MQTT_IDLE_POLL_MS + 49) / 50);
     assert(probes == 1);
+    poll_ms = 0;
+    assert(mqtt_client_yield_until(&ctx, tick + 37) == MQTT_STATUS_SUCCESS && poll_ms == 37);
+    assert(mqtt_client_yield_until(&ctx, tick) == MQTT_STATUS_SUCCESS && poll_ms == 37);
     puts("PASS coreMQTT: full window, QoS 0, out-of-order PUBACK, slot reuse and idle poll");
 
     /* Three separate records readable on the socket, before the next slow write. */
     ack(1);
     ack(2);
     ack(3);
+    /* A nearer service deadline can also stop an active receive batch. */
+    read_ms = 3;
+    assert(mqtt_client_yield_until(&ctx, tick + 3) == MQTT_STATUS_SUCCESS);
+    assert(acks == 2 && available - received == 8 && ctx.read_timeout_override_ms == 3);
+    read_ms = 0;
     assert(mqtt_client_yield(&ctx) == MQTT_STATUS_SUCCESS);
-    assert(acks == 4 && probes == 4 && received == available);
+    assert(acks == 4 && probes == 3 && received == available);
 
     /* Buffered TLS records need no socket poll. Stop after four packets. */
     tls_ready = true;
@@ -256,7 +269,7 @@ void test_mqtt_window(void)
         ack(id);
     }
     assert(mqtt_client_yield(&ctx) == MQTT_STATUS_SUCCESS);
-    assert(acks == 8 && probes == 4 && available - received == 4);
+    assert(acks == 8 && probes == 3 && available - received == 4);
     assert(mqtt_client_yield(&ctx) == MQTT_STATUS_SUCCESS && acks == 9);
     tls_ready = false;
 

@@ -58,7 +58,9 @@ disabled) and with per-allocation accounting on Linux:
 The figures above were published in [9e47ac3](https://github.com/tuya/tuyaopen-core/commit/9e47ac3baf297fe0826a2e5963baa621336dca02), before the DP reporting changes.
 Asynchronous reports retain a payload copy for each selected channel. The
 default queue limits are 32 MQTT messages, 16 LAN reports and 16 BLE reports.
-Entries are allocated on demand. Measure peak heap with representative
+Each LAN TCP connection can also retain up to 8 KiB of serialized frames
+and queue metadata on demand. If the backlog exceeds that limit, the
+service closes that connection. Measure peak heap with representative
 payloads and slow or disconnected links when sizing a device.
 
 ## Get started

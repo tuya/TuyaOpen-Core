@@ -71,6 +71,19 @@
 #define RAND_LEN       16
 #define SESSIONKEY_LEN 16
 
+/* Bound slow peers independently. Retain the serialized frame so resuming
+ * a short TCP write never repeats a prefix or allocates another sequence. */
+#define LAN_TX_MAX_BYTES (2U * LAN_FRAME_MAX_LEN)
+#define LAN_TX_BATCH     4U
+#define LAN_TX_BATCH_MS  8U
+
+typedef struct lan_tx_frame {
+    struct lan_tx_frame *next;
+    uint32_t len;
+    uint32_t offset;
+    uint8_t data[];
+} lan_tx_frame_t;
+
 typedef struct {
     BOOL_T active;
     BOOL_T fault;
@@ -82,6 +95,9 @@ typedef struct {
     uint8_t randB[RAND_LEN];
     uint8_t hmac[HMAC_LEN];
     uint8_t secret_key[SESSIONKEY_LEN];
+    lan_tx_frame_t *tx_head;
+    lan_tx_frame_t *tx_tail;
+    uint32_t tx_bytes;
 } lan_session_t;
 
 typedef struct {
@@ -132,8 +148,8 @@ static lan_cfg_t s_lan_cfg = {.client_num = CLIENT_LMT,
 
 #define LAN_DP_QUEUE_SIZE 16
 
-/* The socket loop owns delivery. Producers must not take lan->mutex: it
- * covers socket writes and retry sleeps. Keep this small guard across restarts
+/* The socket loop owns delivery. Keep producers independent of the session
+ * lock used for serialization and writes. This guard lives across restarts
  * so a late submission can safely observe a closed queue. */
 static MUTEX_HANDLE s_dp_lock;
 static TUYA_QUEUE_HANDLE s_dp_queue;
@@ -170,8 +186,20 @@ static lan_mgr_t *lan_mgr_get(void)
     return s_lan_mgr;
 }
 
+static void lan_tx_clear(lan_session_t *session)
+{
+    while (session->tx_head) {
+        lan_tx_frame_t *frame = session->tx_head;
+        session->tx_head = frame->next;
+        core_free(frame);
+    }
+    session->tx_tail = NULL;
+    session->tx_bytes = 0;
+}
+
 static void lan_session_free(lan_session_t *session)
 {
+    lan_tx_clear(session);
     memset(session, 0, sizeof(lan_session_t));
     session->fd = -1;
 }
@@ -456,92 +484,148 @@ __exit:
     return ret;
 }
 
+/* Caller holds the session lock. A short write or temporary failure
+ * relinquishes the socket thread until select reports writability. */
+static int lan_tx_flush_locked(lan_session_t *session)
+{
+    uint64_t start = core_system_get_millisecond();
+    for (unsigned i = 0; session->tx_head && i < LAN_TX_BATCH; ++i) {
+        lan_tx_frame_t *frame = session->tx_head;
+        uint32_t remaining = frame->len - frame->offset;
+        int n = core_net_send(session->fd, frame->data + frame->offset, remaining);
+        if (n < 0) {
+            int err = core_net_get_errno();
+            if (err == UNW_EAGAIN || err == UNW_EWOULDBLOCK || err == UNW_EINTR) {
+                break;
+            }
+        }
+        if (n <= 0 || (uint32_t)n > remaining) {
+            lan_tx_clear(session);
+            lan_session_fault_set(session);
+            return OPRT_SVC_LAN_SEND_ERR;
+        }
+        frame->offset += n;
+        if (frame->offset < frame->len) {
+            break;
+        }
+        session->tx_head = frame->next;
+        if (!session->tx_head) {
+            session->tx_tail = NULL;
+        }
+        session->tx_bytes -= sizeof(*frame) + frame->len;
+        core_free(frame);
+        if (core_system_get_millisecond() - start >= LAN_TX_BATCH_MS) {
+            break;
+        }
+    }
+    return OPRT_OK;
+}
+
+bool tuya_lan_tx_poll(int fd, bool writable)
+{
+    if (!s_dp_lock) {
+        return false;
+    }
+    /* This and DP draining run on the same socket thread. Keep the manager
+     * alive across the session lookup without nesting the two locks. */
+    core_mutex_lock(s_dp_lock);
+    if (!s_dp_queue || !s_dp_clients) {
+        core_mutex_unlock(s_dp_lock);
+        return false;
+    }
+    s_dp_sending = true;
+    core_mutex_unlock(s_dp_lock);
+
+    lan_mgr_t *lan = lan_mgr_get();
+    core_mutex_lock(lan->mutex);
+    lan_session_t *session = lan_session_get_by_fd(fd);
+    bool pending = session && session->active && !session->fault && session->tx_head;
+    if (pending && writable) {
+        lan_tx_flush_locked(session);
+        pending = session->tx_head != NULL;
+    }
+    core_mutex_unlock(lan->mutex);
+    core_mutex_lock(s_dp_lock);
+    s_dp_sending = false;
+    core_mutex_unlock(s_dp_lock);
+    return pending;
+}
+
 static int lan_send(lan_session_t *session, uint32_t fr_num, uint32_t fr_type, uint32_t ret_code, uint8_t *data,
                     uint32_t len, BOOL_T encryption)
 {
-    int op_ret = OPRT_OK;
-    if (session == NULL) {
-        PR_ERR("param error");
+    lan_mgr_t *lan = lan_mgr_get();
+    if (!lan || !session || (len && !data)) {
         return OPRT_INVALID_PARM;
     }
-    if (session->active == false) {
-        PR_ERR("session->active == false");
-        return OPRT_COM_ERROR;
+    if (len > LAN_TX_MAX_BYTES) {
+        return OPRT_EXCEED_UPPER_LIMIT;
     }
-    core_mutex_lock(s_lan_mgr->mutex);
-    if (session->fault == true) {
-        PR_ERR("session is error");
-        core_mutex_unlock(s_lan_mgr->mutex);
-        return OPRT_SVC_LAN_SOCKET_FAULT;
-    }
-    core_mutex_unlock(s_lan_mgr->mutex);
-
-    uint8_t *send_buf = NULL;
-    uint32_t send_len = 0;
-
-    PR_TRACE("tcp sendbuf socket:%d fr_num:%u fr_type:%d ret:%d len:%d", session->fd, fr_num, fr_type, ret_code, len);
-
-    uint8_t *key = NULL;
-    lan_mgr_t *lan = lan_mgr_get();
-    if (lan->iot_client->is_activated) {
-        if (session->secret_key[0]) {
-            key = (uint8_t *)session->secret_key;
-        } else {
-            key = (uint8_t *)lan->iot_client->activate.localkey;
-        }
-    } else {
-        //! TODO:
-        return OPRT_COM_ERROR;
-    }
-    int plaintext_len = sizeof(lpv35_plaintext_data_t) + len;
-    lpv35_plaintext_data_t *plaintext_data = core_malloc(plaintext_len);
-    if (plaintext_data == NULL) {
-        PR_ERR("plaintext_data fail");
+    lpv35_plaintext_data_t *plain = core_calloc(1, sizeof(*plain) + len);
+    if (!plain) {
         return OPRT_MALLOC_FAILED;
     }
-    memset(plaintext_data, 0, plaintext_len);
-    plaintext_data->ret_code = ret_code;
-    memcpy(plaintext_data->data, data, len);
-    // lpv3.5 test arch
-    lpv35_frame_object_t frame = {.sequence = session->sequence_out++,
-                                  .type = fr_type,
-                                  .data = (void *)plaintext_data,
-                                  .data_len = plaintext_len};
-    send_buf = core_malloc(lpv35_frame_buffer_size_get(&frame));
-    if (send_buf == NULL) {
-        PR_ERR("send_buf malloc fail");
-        core_free(plaintext_data);
-        return OPRT_MALLOC_FAILED;
+    plain->ret_code = ret_code;
+    if (len) {
+        memcpy(plain->data, data, len);
     }
-    memset(send_buf, 0, lpv35_frame_buffer_size_get(&frame));
-    op_ret = lpv35_frame_serialize(key, 16, &frame, send_buf, (int *)&send_len);
-    core_free(plaintext_data);
-    if (op_ret != OPRT_OK) {
-        PR_ERR("lpv35_frame_serialize fail:%d", op_ret);
-        core_free(send_buf);
-        return OPRT_COM_ERROR;
-    }
-    core_mutex_lock(s_lan_mgr->mutex);
-    int ret = core_net_send(session->fd, send_buf, send_len);
-    if (ret <= 0 || ret != send_len) {
-        if ((core_net_get_errno() == UNW_EINTR) || (core_net_get_errno() == UNW_EAGAIN)) {
-            core_system_sleep(100);
-            ret = core_net_send(session->fd, send_buf, send_len);
-            if (ret <= 0 || ret != send_len) {
-                op_ret = OPRT_SVC_LAN_SEND_ERR;
-            }
-        } else {
-            op_ret = OPRT_SVC_LAN_SEND_ERR;
-        }
+    lpv35_frame_object_t frame = {.type = fr_type, .data = (void *)plain, .data_len = sizeof(*plain) + len};
+    int capacity = lpv35_frame_buffer_size_get(&frame);
+    if (capacity <= 0) {
+        core_free(plain);
+        return OPRT_INVALID_PARM;
     }
 
-    core_free(send_buf);
-    if (op_ret == OPRT_SVC_LAN_SEND_ERR) {
+    if (sizeof(lan_tx_frame_t) + capacity > LAN_TX_MAX_BYTES) {
+        core_free(plain);
+        return OPRT_EXCEED_UPPER_LIMIT;
+    }
+
+    /* All frame types share the FIFO, including replies and heartbeats.
+     * Never insert a response into a partially transmitted DP frame. */
+    int ret = OPRT_OK;
+    core_mutex_lock(lan->mutex);
+    if (!session->active || session->fault || !lan->iot_client->is_activated) {
+        ret = OPRT_SVC_LAN_SOCKET_FAULT;
+        goto out;
+    }
+    if (sizeof(lan_tx_frame_t) + capacity > LAN_TX_MAX_BYTES - session->tx_bytes) {
+        /* Terminate only the lagging session. Never truncate a TCP frame. */
+        lan_tx_clear(session);
         lan_session_fault_set(session);
-        PR_ERR("ret:%d send_len:%d errno:%d", ret, send_len, core_net_get_errno());
+        ret = OPRT_EXCEED_UPPER_LIMIT;
+        goto out;
     }
-    core_mutex_unlock(s_lan_mgr->mutex);
-    return op_ret;
+    lan_tx_frame_t *tx = core_malloc(sizeof(*tx) + capacity);
+    if (!tx) {
+        ret = OPRT_MALLOC_FAILED;
+        goto out;
+    }
+    uint8_t *key = session->secret_key[0] ? session->secret_key : (uint8_t *)lan->iot_client->activate.localkey;
+    frame.sequence = session->sequence_out;
+    int written = 0;
+    ret = lpv35_frame_serialize(key, 16, &frame, tx->data, &written);
+    if (ret != OPRT_OK || written != capacity) {
+        core_free(tx);
+        ret = OPRT_COM_ERROR;
+        goto out;
+    }
+    session->sequence_out++;
+    tx->next = NULL;
+    tx->len = written;
+    tx->offset = 0;
+    session->tx_bytes += sizeof(*tx) + tx->len;
+    if (session->tx_tail) {
+        session->tx_tail->next = tx;
+        session->tx_tail = tx;
+    } else {
+        session->tx_head = session->tx_tail = tx;
+        ret = lan_tx_flush_locked(session);
+    }
+out:
+    core_mutex_unlock(lan->mutex);
+    core_free(plain);
+    return ret;
 }
 
 static int lan_setup_udp_serv_socket(int port)
@@ -556,7 +640,8 @@ static int lan_setup_udp_serv_socket(int port)
         ret = fd;
         goto __exit;
     }
-    ret = core_net_set_reuse(fd);
+    ret = core_net_set_block(fd, false);
+    ret |= core_net_set_reuse(fd);
     ret |= core_net_bind(fd, TY_IPADDR_ANY, port);
     if (OPRT_OK != ret) {
         ret = OPRT_SOCK_ERR;
@@ -778,13 +863,13 @@ int tuya_lan_dp_report(char *dpstr)
     return ret;
 }
 
-void tuya_lan_dp_report_flush(void)
+bool tuya_lan_dp_report_flush(void)
 {
     if (!s_dp_lock) {
-        return;
+        return false;
     }
-    /* A continuous producer must not starve socket reads. */
-    for (int i = 0; i < LAN_DP_QUEUE_SIZE; ++i) {
+    uint64_t start = core_system_get_millisecond();
+    for (unsigned i = 0; i < LAN_TX_BATCH; ++i) {
         char *data = NULL;
         core_mutex_lock(s_dp_lock);
         if (s_dp_queue) {
@@ -803,7 +888,14 @@ void tuya_lan_dp_report_flush(void)
             PR_WARN("LAN DP send failed: %d", ret);
         }
         core_free(data);
+        if (core_system_get_millisecond() - start >= LAN_TX_BATCH_MS) {
+            break;
+        }
     }
+    core_mutex_lock(s_dp_lock);
+    bool more = s_dp_queue && tuya_queue_get_used_num(s_dp_queue);
+    core_mutex_unlock(s_dp_lock);
+    return more;
 }
 
 static void lan_protocol_process(lan_mgr_t *lan, lan_session_t *session, lpv35_frame_object_t *frame)
@@ -1182,8 +1274,11 @@ static void lan_tcp_serv_sock_read(int32_t fd)
     }
     // set reuse
     core_net_set_reuse(cfd);
-    // set no block
-    core_net_set_block(cfd, false);
+    /* A blocking client socket could stall all other panels. */
+    if (core_net_set_block(cfd, false) != OPRT_OK) {
+        core_net_close(cfd);
+        return;
+    }
 
     // add socket
     lan_sesison_add(cfd, core_time_get_posix());
@@ -1309,19 +1404,12 @@ static void lan_udp_serv_sock_read(int32_t fd)
         return;
     }
     int ret = core_net_send_to(fd, send_buf, olen, addr_json, SERV_PORT_APP_UDP_BCAST);
-    if (ret < 0) {
-        if ((core_net_get_errno() == UNW_EINTR) || (core_net_get_errno() == UNW_EAGAIN)) {
-            core_system_sleep(100);
-            ret = core_net_send_to(fd, send_buf, olen, addr_json, SERV_PORT_APP_UDP_BCAST);
-            if (ret < 0) {
-                op_ret = OPRT_SVC_LAN_SEND_ERR;
-            }
-        } else {
-            op_ret = OPRT_SVC_LAN_SEND_ERR;
-        }
+    /* Discovery shares the receive loop. Never sleep on a full UDP socket. */
+    if (ret < 0 && core_net_get_errno() == UNW_EINTR) {
+        ret = core_net_send_to(fd, send_buf, olen, addr_json, SERV_PORT_APP_UDP_BCAST);
     }
     core_free(send_buf);
-    if (op_ret == OPRT_SVC_LAN_SEND_ERR) {
+    if (ret < 0) {
         PR_ERR("sendto Fail: len:%d ret:%d,errno:%d port:%d", olen, ret, core_net_get_errno(), SERV_PORT_APP_UDP_BCAST);
     }
 }

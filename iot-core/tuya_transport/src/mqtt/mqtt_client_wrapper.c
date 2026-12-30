@@ -964,6 +964,11 @@ static int mqtt_idle_poll(mqtt_client_context_t *context, int remaining, bool *w
 
 mqtt_client_status_t mqtt_client_yield(void *client)
 {
+    return mqtt_client_yield_until(client, UINT64_MAX);
+}
+
+mqtt_client_status_t mqtt_client_yield_until(void *client, uint64_t deadline_ms)
+{
     mqtt_client_context_t *context = (mqtt_client_context_t *)client;
 
     if (context == NULL || !__client_ref(context)) {
@@ -1015,7 +1020,15 @@ mqtt_client_status_t mqtt_client_yield(void *client)
         __conn_lock();
         if (__link_state_get(context) == MQTT_LINK_CONNECTED && context->network != NULL) {
             polled = true;
-            ready = mqtt_idle_poll(context, remaining, &woken);
+            uint64_t now = core_system_get_millisecond();
+            if (now >= deadline_ms) {
+                ready = 0;
+            } else {
+                if (deadline_ms - now < (uint64_t)remaining) {
+                    remaining = (int)(deadline_ms - now);
+                }
+                ready = mqtt_idle_poll(context, remaining, &woken);
+            }
         }
         __conn_unlock();
 
@@ -1037,6 +1050,12 @@ mqtt_client_status_t mqtt_client_yield(void *client)
             __client_unref(context);
             return MQTT_STATUS_NETWORK_TIMEOUT;
         }
+        /* A publish deadline is service work, not an idle keepalive tick.
+         * Avoid an extra transport read after the timer has fired. */
+        if (ready == 0 && core_system_get_millisecond() >= deadline_ms) {
+            __client_unref(context);
+            return MQTT_STATUS_SUCCESS;
+        }
         /* ready == 0 (idle timeout) still needs one ProcessLoop below so
          * keepalive can send PINGREQ; ready > 0 means data is waiting. */
     }
@@ -1047,8 +1066,9 @@ mqtt_client_status_t mqtt_client_yield(void *client)
     t0 = core_system_get_millisecond();
     for (unsigned pass = 0; pass < MQTT_RX_BATCH_MAX; ++pass) {
         __mqtt_lock();
+        uint64_t now = core_system_get_millisecond();
         if (__link_state_get(context) != MQTT_LINK_CONNECTED || __poll_abort_get(context) ||
-            (pass && core_system_get_millisecond() - t0 >= MQTT_RX_BATCH_MS)) {
+            now >= deadline_ms || (pass && now - t0 >= MQTT_RX_BATCH_MS)) {
             __mqtt_unlock();
             break;
         }
@@ -1056,7 +1076,11 @@ mqtt_client_status_t mqtt_client_yield(void *client)
         /* ProcessLoop calls recv even for buffered packets. Keep that read
          * short when draining or waking for an outbound publish, while
          * still servicing simultaneous inbound traffic and keepalive. */
-        context->read_timeout_override_ms = (pass || woken) ? MQTT_RX_PROBE_MS : (int)MQTT_READ_AFTER_ACTIVITY_MS;
+        int read_ms = (pass || woken) ? MQTT_RX_PROBE_MS : (int)MQTT_READ_AFTER_ACTIVITY_MS;
+        if (deadline_ms - now < (uint64_t)read_ms) {
+            read_ms = (int)(deadline_ms - now);
+        }
+        context->read_timeout_override_ms = read_ms;
         mqtt_status = MQTT_ProcessLoop(&context->mqclient);
         if (mqtt_status != MQTTSuccess && mqtt_status != MQTTNoDataAvailable && mqtt_status != MQTTNeedMoreBytes) {
             __mqtt_unlock();
@@ -1070,8 +1094,9 @@ mqtt_client_status_t mqtt_client_yield(void *client)
         bool buffered = mqtt_status == MQTTSuccess && context->mqclient.index > 0;
         bool active = buffered || mqtt_status == MQTTNeedMoreBytes ||
                       __atomic_load_n(&context->io_activity, __ATOMIC_ACQUIRE);
+        now = core_system_get_millisecond();
         if (!active || pass + 1 == MQTT_RX_BATCH_MAX || __poll_abort_get(context) ||
-            __link_state_get(context) != MQTT_LINK_CONNECTED || core_system_get_millisecond() - t0 >= MQTT_RX_BATCH_MS) {
+            __link_state_get(context) != MQTT_LINK_CONNECTED || now >= deadline_ms || now - t0 >= MQTT_RX_BATCH_MS) {
             __mqtt_unlock();
             break;
         }
@@ -1097,7 +1122,9 @@ mqtt_client_status_t mqtt_client_yield(void *client)
 
     /* Fairness for publishers during a burst of back-to-back packets: after
      * the lock-free wait this is only a small extra latency per iteration. */
-    core_system_sleep(MQTT_YIELD_GAP_MS);
+    if (core_system_get_millisecond() < deadline_ms) {
+        core_system_sleep(MQTT_YIELD_GAP_MS);
+    }
     __client_unref(context);
     return MQTT_STATUS_SUCCESS;
 }
