@@ -174,7 +174,7 @@ OPERATE_RET klvlist_2_data(klv_node_s *list, uint8_t **data, uint32_t *len, uint
         return OPRT_INVALID_PARM;
     }
 
-    static uint32_t sn = 1;
+    static uint32_t next_sn = 1;
     klv_node_s *node = list;
     // type: 1: 4.x protocol dp report
     uint8_t type = 1;
@@ -202,6 +202,7 @@ OPERATE_RET klvlist_2_data(klv_node_s *list, uint8_t **data, uint32_t *len, uint
     }
 
     unsigned int offset = 0;
+    uint32_t sn = __atomic_fetch_add(&next_sn, 1, __ATOMIC_RELAXED);
     // fill v4 head info
     if (1 == type) {
         mk_data[offset++] = 0;
@@ -243,11 +244,6 @@ OPERATE_RET klvlist_2_data(klv_node_s *list, uint8_t **data, uint32_t *len, uint
     *len = offset;
     *data = mk_data;
 
-    // if(ty_get_sync_rpt_flag() && (FALSE == query)){
-    //     ty_upd_dp_sync_sn(sn);
-    // }
-
-    sn++;
     return OPRT_OK;
 }
 
@@ -339,14 +335,21 @@ static OPERATE_RET __result_code_resp_v4(uint16_t type, uint32_t ack_sn, uint8_t
     return tuya_ble_send(type, ack_sn, data_code, 6);
 }
 
-static OPERATE_RET __dp_data_report_data(uint16_t type, uint8_t *p_data, uint32_t len)
+/* Serialize on the producer while object strings and raw data are still
+ * valid. The work queue owns only the resulting contiguous payload. */
+static int ble_dp_submit(klv_node_s *list, uint16_t type, uint32_t *timestamp, bool query)
 {
-    if ((p_data == NULL) || (len > TUYA_BLE_TRANSMISSION_MAX_DATA_LEN) || (len == 0)) {
-        PR_ERR("dp data len err:%u", len);
-        return OPRT_INVALID_PARM;
+    uint8_t *data = NULL;
+    uint32_t len = 0;
+    int ret = klvlist_2_data(list, &data, &len, timestamp, query, 0);
+    free_klv_list(list);
+    if (ret == OPRT_OK) {
+        ret = tuya_ble_dp_enqueue(type, data, len);
     }
-    tuya_ble_raw_print("__dp_data_report_data", 64, p_data, len);
-    return tuya_ble_send(type, 0, p_data, len);
+    if (ret != OPRT_OK) {
+        core_free(data);
+    }
+    return ret;
 }
 
 klv_node_s *__make_obj_dp_klv_list(dp_rept_in_t *dpin)
@@ -396,6 +399,9 @@ klv_node_s *__make_obj_dp_klv_list(dp_rept_in_t *dpin)
             continue;
         }
         p_node = make_klv_list(p_node, p_dp->id, new_type, new_data, new_len);
+        if (!p_node) {
+            return NULL;
+        }
     }
 
     return p_node;
@@ -403,24 +409,9 @@ klv_node_s *__make_obj_dp_klv_list(dp_rept_in_t *dpin)
 
 OPERATE_RET ty_bt_dp_data_report(klv_node_s *p_node, uint32_t time_stamp)
 {
-    OPERATE_RET ret = OPRT_OK;
-    uint16_t type = FRM_STAT_REPORT;
-
-    if (NULL == p_node) {
-        return OPRT_INVALID_PARM;
-    }
-
     time_stamp = UNI_HTONL(time_stamp);
-    uint32_t *p_time_stamp = (time_stamp > 0) ? &time_stamp : NULL;
-    uint8_t *p_new_data = NULL;
-    uint32_t new_data_len = 0;
-    klvlist_2_data(p_node, &p_new_data, &new_data_len, p_time_stamp, FALSE, 0);
-    free_klv_list(p_node);
-
-    type = (NULL != p_time_stamp) ? FRM_DP_STAT_REPORT_WITH_TIME_V4 : FRM_DP_STAT_REPORT_V4;
-    ret = __dp_data_report_data(type, p_new_data, new_data_len);
-    core_free(p_new_data);
-    return ret;
+    uint16_t type = time_stamp ? FRM_DP_STAT_REPORT_WITH_TIME_V4 : FRM_DP_STAT_REPORT_V4;
+    return ble_dp_submit(p_node, type, time_stamp ? &time_stamp : NULL, false);
 }
 
 static __attribute__((unused)) klv_node_s *__get_response_query_dp_data(const uint8_t *dpid, const uint8_t num)
@@ -738,14 +729,7 @@ static int ble_dp_query(ble_packet_t *req, void *priv_data)
     core_mutex_unlock(schema->mutex);
 
     if (p_node != NULL) {
-        uint16_t type = FRM_DP_STAT_REPORT_V4;
-        uint8_t *p_new_data = NULL;
-        uint32_t new_data_len = 0;
-
-        klvlist_2_data(p_node, &p_new_data, &new_data_len, NULL, TRUE, 0);
-        free_klv_list(p_node);
-        __dp_data_report_data(type, p_new_data, new_data_len);
-        core_free(p_new_data);
+        return ble_dp_submit(p_node, FRM_DP_STAT_REPORT_V4, NULL, true);
     }
 
     return OPRT_OK;

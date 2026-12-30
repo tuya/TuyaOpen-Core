@@ -54,8 +54,9 @@
  * lock, so idle wake-ups drop from 5/s (200 ms read cap) to 1/period, and a
  * publisher never waits behind an idle receive. Keepalive is still serviced
  * every period. 1000 ms keeps tuya_iot_yield()/matop timeouts responsive;
- * battery products can override it (e.g. 5000) at compile time. The P2P/DP
- * publish path does not depend on this period.
+ * battery products can override it (e.g. 5000) at compile time. A local
+ * loopback notification interrupts the wait for queued publishes and stop.
+ * Without a selectable loopback, the poll checks for work every 50 ms.
  */
 #ifndef MQTT_IDLE_POLL_MS
 #define MQTT_IDLE_POLL_MS (1000U)
@@ -65,11 +66,8 @@
  * @brief Granularity of the idle poll, in milliseconds. 0 = wait the whole
  * MQTT_IDLE_POLL_MS in one select.
  *
- * The poll loop checks the "disconnect requested" flag between slices. A
- * non-zero slice lets stop/destroy return sooner, but every slice is a CPU
- * wake-up: 100 ms slices would wake 10 times/s and defeat the power goal.
- * Leave 0 for the lowest idle wake rate; set e.g. 100 only if the
- * application needs faster cancellation than the idle period.
+ * Each slice checks for pending work or shutdown, even if a notification
+ * could not be delivered. Leave 0 for the lowest idle wake rate.
  */
 #ifndef MQTT_IDLE_POLL_SLICE_MS
 #define MQTT_IDLE_POLL_SLICE_MS (0U)

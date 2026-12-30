@@ -35,6 +35,7 @@
  */
 
 #include "core_api.h"
+#include "tuya_queue.h"
 #include "ble_mgr.h"
 #include "core_event.h"
 #include "tuya_iot.h"
@@ -122,6 +123,19 @@ typedef struct {
 
 static tuya_ble_mgr_t *s_ble_mgr = NULL;
 static bool s_ble_debug = false;
+
+#define BLE_DP_QUEUE_SIZE 16
+#define BLE_DP_BATCH_SIZE 4
+
+/* The send lock covers a complete frame, including its sequence number and
+ * all fragments. Producers take only the short queue lock. Both locks outlive
+ * the manager so pending work can safely observe a disconnect or restart. */
+static MUTEX_HANDLE s_ble_send_lock;
+static MUTEX_HANDLE s_ble_dp_lock;
+static TUYA_QUEUE_HANDLE s_ble_dp_queue;
+static bool s_ble_dp_scheduled;
+static bool s_ble_dp_ready;
+static uintptr_t s_ble_dp_generation;
 
 /**
  * @brief Prints the raw data in hexadecimal format.
@@ -541,18 +555,19 @@ static void ble_mointor_timer_cb(TIMER_ID timer_id, void *arg)
  * @brief Checks if the device is connected to a BLE device.
  *
  * This function checks if the device is connected to a BLE device by
- * verifying if the `s_ble_mgr` pointer is not NULL and if the `is_paired`
- * flag is set.
+ * checking the report queue state established after pairing.
  *
  * @return true if the device is connected, false otherwise.
  */
 bool tuya_ble_is_connected(void)
 {
-    if (NULL == s_ble_mgr) {
+    if (!s_ble_dp_lock) {
         return false;
     }
-
-    return s_ble_mgr->is_paired;
+    core_mutex_lock(s_ble_dp_lock);
+    bool ready = s_ble_dp_ready;
+    core_mutex_unlock(s_ble_dp_lock);
+    return ready;
 }
 
 /**
@@ -679,7 +694,7 @@ __exit:
     return OPRT_COM_ERROR;
 }
 
-static int ble_packet_resp(tuya_ble_mgr_t *ble, ble_packet_t *resp)
+static int ble_packet_resp_locked(tuya_ble_mgr_t *ble, ble_packet_t *resp)
 {
     int rt = OPRT_OK;
     uint8_t *pbuf = NULL;
@@ -733,6 +748,14 @@ __exit:
     return rt;
 }
 
+static int ble_packet_resp(tuya_ble_mgr_t *ble, ble_packet_t *resp)
+{
+    core_mutex_lock(s_ble_send_lock);
+    int ret = ble_packet_resp_locked(ble, resp);
+    core_mutex_unlock(s_ble_send_lock);
+    return ret;
+}
+
 /**
  * @brief Sends a packet over BLE.
  *
@@ -746,7 +769,7 @@ __exit:
  * @param[in] packet The BLE packet to be sent.
  * @return The result of the BLE packet response.
  */
-int tuya_ble_send_packet(ble_packet_t *packet)
+static int ble_send_packet_locked(ble_packet_t *packet)
 {
     tuya_ble_mgr_t *ble = s_ble_mgr;
 
@@ -768,7 +791,99 @@ int tuya_ble_send_packet(ble_packet_t *packet)
     tuya_ble_raw_print("ble packet", 8, packet->data, packet->len);
     PR_TRACE("ble send. type:0x%x encrpyt:%d", packet->type, packet->encrypt_mode);
 
-    return ble_packet_resp(ble, packet);
+    return ble_packet_resp_locked(ble, packet);
+}
+
+int tuya_ble_send_packet(ble_packet_t *packet)
+{
+    if (!s_ble_send_lock) {
+        return OPRT_OK;
+    }
+    core_mutex_lock(s_ble_send_lock);
+    int ret = ble_send_packet_locked(packet);
+    core_mutex_unlock(s_ble_send_lock);
+    return ret;
+}
+
+static void ble_dp_flush(void *generation)
+{
+    unsigned int batch = 0;
+    for (;;) {
+        ble_packet_t packet;
+        core_mutex_lock(s_ble_send_lock);
+        core_mutex_lock(s_ble_dp_lock);
+        if ((uintptr_t)generation != s_ble_dp_generation) {
+            core_mutex_unlock(s_ble_dp_lock);
+            core_mutex_unlock(s_ble_send_lock);
+            return;
+        }
+        /* Yield to unrelated system work between bursts. If rescheduling
+         * fails, this worker must still drain the already accepted frames. */
+        if (batch >= BLE_DP_BATCH_SIZE && tuya_queue_get_used_num(s_ble_dp_queue) &&
+            core_workq_schedule(WORKQ_SYSTEM, ble_dp_flush, generation) == OPRT_OK) {
+            core_mutex_unlock(s_ble_dp_lock);
+            core_mutex_unlock(s_ble_send_lock);
+            return;
+        }
+        if (!s_ble_dp_ready || tuya_queue_output(s_ble_dp_queue, &packet) != OPRT_OK) {
+            s_ble_dp_scheduled = false;
+            core_mutex_unlock(s_ble_dp_lock);
+            core_mutex_unlock(s_ble_send_lock);
+            return;
+        }
+        core_mutex_unlock(s_ble_dp_lock);
+        int ret = ble_send_packet_locked(&packet);
+        core_mutex_unlock(s_ble_send_lock);
+        core_free(packet.data);
+        ++batch;
+        if (ret != OPRT_OK) {
+            PR_WARN("BLE DP send failed: %d", ret);
+        }
+    }
+}
+
+int tuya_ble_dp_enqueue(uint16_t type, uint8_t *data, uint32_t len)
+{
+    if (!data || !len || len > TUYA_BLE_TRANSMISSION_MAX_DATA_LEN || !s_ble_dp_lock) {
+        return OPRT_INVALID_PARM;
+    }
+    ble_packet_t packet = {.type = type, .data = data, .len = len};
+    core_mutex_lock(s_ble_dp_lock);
+    int ret = OPRT_COM_ERROR;
+    if (s_ble_dp_ready) {
+        /* Schedule under the lock before transferring ownership: a full
+         * work queue cannot strand an accepted packet without a consumer. */
+        if (!s_ble_dp_scheduled) {
+            ret = core_workq_schedule(WORKQ_SYSTEM, ble_dp_flush, (void *)s_ble_dp_generation);
+            s_ble_dp_scheduled = (ret == OPRT_OK);
+        }
+        if (s_ble_dp_scheduled) {
+            ret = tuya_queue_input(s_ble_dp_queue, &packet);
+        }
+    }
+    core_mutex_unlock(s_ble_dp_lock);
+    return ret;
+}
+
+static void ble_dp_stop(bool release)
+{
+    core_mutex_lock(s_ble_dp_lock);
+    s_ble_dp_ready = false;
+    ++s_ble_dp_generation;
+    s_ble_dp_scheduled = false;
+    ble_packet_t packet;
+    while (s_ble_dp_queue && tuya_queue_output(s_ble_dp_queue, &packet) == OPRT_OK) {
+        core_free(packet.data);
+    }
+    if (release && s_ble_dp_queue) {
+        tuya_queue_release(s_ble_dp_queue);
+        s_ble_dp_queue = NULL;
+    }
+    core_mutex_unlock(s_ble_dp_lock);
+
+    /* Wait for a frame already on the air before resetting session state. */
+    core_mutex_lock(s_ble_send_lock);
+    core_mutex_unlock(s_ble_send_lock);
 }
 
 /**
@@ -854,6 +969,11 @@ static int ble_pair_req(ble_packet_t *req, void *priv_data)
 
     TUYA_CALL_ERR_GOTO(ble_packet_resp(ble, &resp), __exit);
 
+    if (result != 1) {
+        core_mutex_lock(s_ble_dp_lock);
+        s_ble_dp_ready = (s_ble_dp_queue != NULL);
+        core_mutex_unlock(s_ble_dp_lock);
+    }
     uint8_t netstat = 0;
     tuya_iot_client_t *client = ble->cfg.client;
     if (client != NULL && client->config.network_check != NULL && client->config.network_check()) {
@@ -1115,6 +1235,7 @@ static void core_ble_event_callback(void *data)
     } break;
 
     case CORE_BLE_EVT_DISCONNECT: {
+        ble_dp_stop(false);
         if (NULL != ble->adv_mutex) {
             core_mutex_lock(ble->adv_mutex);
         }
@@ -1196,6 +1317,7 @@ int tuya_ble_deinit(void)
         return OPRT_OK;
     }
     PR_NOTICE("ble deinit...");
+    ble_dp_stop(true);
     if (ble->pair_timer) {
         core_sw_timer_delete(ble->pair_timer);
     }
@@ -1261,6 +1383,18 @@ int tuya_ble_init(tuya_ble_cfg_t *cfg)
     if (s_ble_mgr) {
         return OPRT_OK;
     }
+    if (!s_ble_send_lock) {
+        rt = core_mutex_create_init(&s_ble_send_lock);
+        if (rt != OPRT_OK) {
+            return rt;
+        }
+    }
+    if (!s_ble_dp_lock) {
+        rt = core_mutex_create_init(&s_ble_dp_lock);
+        if (rt != OPRT_OK) {
+            return rt;
+        }
+    }
     tuya_ble_mgr_t *ble = NULL;
     ble = core_malloc(sizeof(tuya_ble_mgr_t));
     if (NULL == ble) {
@@ -1300,6 +1434,7 @@ int tuya_ble_init(tuya_ble_cfg_t *cfg)
     tuya_ble_session_add(BLE_SESSION_CHANNEL, ble_session_channel_process, ble);
     tuya_ble_session_add(BLE_SESSION_DP, ble_session_dp_process, ble->cfg.client);
     ble->role = CORE_BLE_ROLE_PERIPERAL | CORE_BLE_ROLE_CENTRAL;
+    TUYA_CALL_ERR_GOTO(tuya_queue_create(BLE_DP_QUEUE_SIZE, sizeof(ble_packet_t), &s_ble_dp_queue), __exit);
     TUYA_CALL_ERR_GOTO(core_ble_bt_init(ble->role, core_ble_event_on_worq), __exit);
     PR_NOTICE("tuya ble init success finish");
 

@@ -30,21 +30,56 @@
 #include "ble_dp.h"
 #endif
 
-static DELAYED_WORK_HANDLE s_tmm_dp_sync = NULL;
+static int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s);
 
-int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s);
+/* Called under the publish-list lock. Producers release the schema mutex
+ * before queuing. Reject the entire encoded packet if any field changed.
+ * The next sync rebuilds it from only the DPs that still need an ACK. */
+static bool dp_snapshot_current(void *user_data)
+{
+    dp_rept_valid_t *snapshot = user_data;
+    dp_schema_t *schema = snapshot->schema;
+    tuya_iot_client_t *client = tuya_iot_client_get();
+    if (!client || !client->is_activated || client->schema != schema) {
+        return false;
+    }
+    bool current = true;
+    core_mutex_lock(schema->mutex);
+    for (int i = 0; i < snapshot->num; ++i) {
+        dp_node_t *node = dp_node_find(schema, snapshot->dpid[i]);
+        if (!node || node->report_generation != snapshot->generation) {
+            current = false;
+            break;
+        }
+    }
+    core_mutex_unlock(schema->mutex);
+    return current;
+}
 
 static void dp_sync_cb(int result, void *user_data)
 {
     dp_rept_valid_t *dpvalid = (dp_rept_valid_t *)user_data;
 
-    if (OPRT_OK == result) {
+    tuya_iot_client_t *client = tuya_iot_client_get();
+    if (!client || !client->is_activated || client->schema != dpvalid->schema) {
+        core_free(dpvalid);
+        return;
+    }
+    if (result == OPRT_OK) {
+        /* An older PUBACK must not clear a newer value, especially when
+         * that value was rejected because the publish queue was full. */
+        dp_schema_t *schema = dpvalid->schema;
+        core_mutex_lock(schema->mutex);
         for (int i = 0; i < dpvalid->num; i++) {
-            dp_pv_stat_set(dpvalid->schema, dpvalid->dpid[i], PV_STAT_CLOUD);
+            dp_node_t *node = dp_node_find(schema, dpvalid->dpid[i]);
+            if (node && node->report_generation == dpvalid->generation) {
+                node->pv_stat = PV_STAT_CLOUD;
+            }
         }
-    } else {
-        //! start mqtt cloud sync
-        tuya_iot_dp_sync_start(tuya_iot_client_get(), 5);
+        core_mutex_unlock(schema->mutex);
+    } else if (tuya_mqtt_is_running(&client->mqctx) && result != OPRT_RESOURCE_NOT_READY) {
+        /* A superseded replay already has the reconnect sync scheduled. */
+        tuya_iot_dp_sync_start(client, 5);
     }
 
     core_free(dpvalid);
@@ -62,9 +97,11 @@ void tuya_iot_dp_sync_process(void *data)
 {
     tuya_iot_client_t *client = (tuya_iot_client_t *)data;
 
+    if (!client || client != tuya_iot_client_get() || !client->is_activated || !tuya_mqtt_is_running(&client->mqctx)) {
+        return;
+    }
     if (!tuya_iot_is_connected()) {
-        //! continue;
-        core_workq_start_delayed(s_tmm_dp_sync, 5000, LOOP_ONCE);
+        tuya_iot_dp_sync_start(client, 5);
         return;
     }
 
@@ -74,7 +111,7 @@ void tuya_iot_dp_sync_process(void *data)
     int ret = dp_obj_dump_stat_local_json(client->activate.devid, &dpvalid, &dpsjson, 0);
     if (OPRT_OK != ret) {
         PR_ERR("dp sync stat local failed %d", ret);
-        core_workq_start_delayed(s_tmm_dp_sync, 5000, LOOP_ONCE);
+        tuya_iot_dp_sync_start(client, 5);
         return;
     }
 
@@ -86,35 +123,63 @@ void tuya_iot_dp_sync_process(void *data)
         return;
     }
 
-    tuya_iot_dp_report_json_async(client, dpsjson, NULL, dp_sync_cb, dpvalid, 5000);
+    ret = tuya_iot_dp_report_snapshot(client, dpsjson, dpvalid, dp_sync_cb, dp_snapshot_current);
+    if (ret != OPRT_OK) {
+        /* A rejected submission never calls dp_sync_cb. */
+        core_free(dpvalid);
+        tuya_iot_dp_sync_start(client, 5);
+    }
     core_free(dpsjson);
 }
 
-/**
- * @brief Initiates the synchronization of device data points with the Tuya IoT
- * platform.
- *
- * This function is used to start the synchronization of device data points with
- * the Tuya IoT platform.
- *
- * @param client Pointer to the Tuya IoT client structure.
- * @param timeout_s Timeout value in seconds for the synchronization process.
- *
- * @return Returns 0 on success, or a negative error code on failure.
- */
-int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s)
+static int tuya_iot_dp_sync_start(tuya_iot_client_t *client, uint32_t timeout_s)
 {
-    int ret = OPRT_OK;
-
-    if (NULL == s_tmm_dp_sync) {
-        ret = core_workq_init_delayed(WORKQ_HIGHTPRI, tuya_iot_dp_sync_process, client, &s_tmm_dp_sync);
-        if (OPRT_OK != ret) {
-            PR_DEBUG("do sync worqk init failed\r\n");
-            return ret;
-        }
+    dp_schema_t *schema = client->schema;
+    if (!client->is_activated || !schema) {
+        return OPRT_RESOURCE_NOT_READY;
     }
 
-    return core_workq_start_delayed(s_tmm_dp_sync, timeout_s * 1000, LOOP_ONCE);
+    /* The connection callback, local producers and failed ACKs can all
+     * request the first retry concurrently. Share a single one-shot timer. */
+    int ret = OPRT_OK;
+    core_mutex_lock(schema->mutex);
+    if (!client->is_activated || client->schema != schema) {
+        core_mutex_unlock(schema->mutex);
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    if (!client->dp_sync_work) {
+        ret = core_workq_init_delayed(WORKQ_HIGHTPRI, tuya_iot_dp_sync_process, client, &client->dp_sync_work);
+    }
+    if (ret == OPRT_OK) {
+        ret = core_workq_start_delayed(client->dp_sync_work, timeout_s * 1000, LOOP_ONCE);
+    }
+    core_mutex_unlock(schema->mutex);
+    return ret;
+}
+
+void tuya_iot_dp_on_connected(tuya_iot_client_t *client)
+{
+    /* A one-shot retry may have elapsed while MQTT was not running. Allow
+     * replayed in-flight reports to be ACKed before rebuilding any snapshot. */
+    if (client->is_activated && client->schema && tuya_mqtt_is_running(&client->mqctx) &&
+        dp_schema_has_pending_reports(client->schema)) {
+        tuya_iot_dp_sync_start(client, 1);
+    }
+}
+
+void tuya_iot_dp_sync_stop(tuya_iot_client_t *client)
+{
+    dp_schema_t *schema = client->schema;
+    if (!schema) {
+        return;
+    }
+    core_mutex_lock(schema->mutex);
+    DELAYED_WORK_HANDLE work = client->dp_sync_work;
+    client->dp_sync_work = NULL;
+    core_mutex_unlock(schema->mutex);
+    if (work) {
+        core_workq_cancel_delayed(work);
+    }
 }
 
 /**
@@ -203,7 +268,12 @@ int tuya_iot_dp_parse(tuya_iot_client_t *client, dp_cmd_type_t cmd_tp, cJSON *cm
     msg->data_js = cmd_js;
     msg->user_data = client;
 
-    return core_workq_schedule(WORKQ_HIGHTPRI, tuya_iot_dp_parse_on_worq, msg);
+    int ret = core_workq_schedule(WORKQ_HIGHTPRI, tuya_iot_dp_parse_on_worq, msg);
+    if (ret != OPRT_OK) {
+        /* cmd_js still belongs to the caller on rejection. */
+        core_free(msg);
+    }
+    return ret;
 }
 
 /**
@@ -232,7 +302,7 @@ int tuya_iot_dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_
         PR_DEBUG("client no active");
         return OPRT_COM_ERROR;
     }
-    if (NULL == dps || 0 == dpscnt) {
+    if (NULL == dps || 0 == dpscnt || dpscnt > UINT8_MAX) {
         return OPRT_INVALID_PARM;
     }
 
@@ -307,6 +377,7 @@ int tuya_iot_dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_
 
     ret = dp_rept_json_output(schema, &dpin, dpvalid, &dpout);
     if (OPRT_OK != ret) {
+        core_free(dpvalid);
         PR_DEBUG("dp rept json output error %d", ret);
         return ret;
     }
@@ -316,16 +387,22 @@ int tuya_iot_dp_obj_report(tuya_iot_client_t *client, const char *devid, dp_obj_
     if (tuya_lan_is_connected() && NULL != dpout.dpsjson) {
         char *out = NULL;
         PR_DEBUG("lan channel report");
-        dp_rept_json_append(schema, dpout.dpsjson, NULL, NULL, 0, &out);
-        ret = tuya_lan_dp_report(out);
+        ret = dp_rept_json_append(schema, dpout.dpsjson, NULL, NULL, 0, &out);
+        if (ret == OPRT_OK) {
+            ret = tuya_lan_dp_report(out);
+        }
         core_free(out);
         tuya_iot_dp_sync_start(client, 5);
     }
 
     if (tuya_iot_is_connected() && NULL != dpout.dpsjson) {
         PR_DEBUG("mqtt channel report");
-        ret = tuya_iot_dp_report_json_with_notify(client, dpout.dpsjson, NULL, dp_sync_cb, dpvalid, 5000);
-        need_free_dpvalid = false;
+        int mqtt_ret = tuya_iot_dp_report_snapshot(client, dpout.dpsjson, dpvalid, dp_sync_cb, dp_snapshot_current);
+        need_free_dpvalid = (mqtt_ret != OPRT_OK);
+        if (mqtt_ret != OPRT_OK) {
+            ret = mqtt_ret;
+            tuya_iot_dp_sync_start(client, 5);
+        }
     }
 
     if (need_free_dpvalid) {
@@ -472,15 +549,24 @@ int tuya_iot_dp_raw_report(tuya_iot_client_t *client, const char *devid, dp_raw_
         return OPRT_BUFFER_NOT_ENOUGH;
     }
 
-    if (tuya_lan_is_connected()) {
+    bool lan_connected = tuya_lan_is_connected();
+    if (lan_connected) {
         char *out = NULL;
-        dp_rept_json_append(schema, dpout.dpsjson, NULL, NULL, 0, &out);
-        ret = tuya_lan_dp_report(out);
+        ret = dp_rept_json_append(schema, dpout.dpsjson, NULL, NULL, 0, &out);
+        if (ret == OPRT_OK) {
+            ret = tuya_lan_dp_report(out);
+        }
         core_free(out);
     }
 
     if (tuya_iot_is_connected()) {
-        ret = tuya_iot_dp_report_json_async(client, dpout.dpsjson, NULL, dp_raw_async_cb, NULL, timeout);
+        int mqtt_ret = tuya_iot_dp_report_json_async(client, dpout.dpsjson, NULL, dp_raw_async_cb, NULL, timeout);
+        if (mqtt_ret != OPRT_OK) {
+            ret = mqtt_ret;
+        }
+    } else if (!lan_connected) {
+        /* Raw events have no state cache to replay on reconnect. */
+        ret = OPRT_RESOURCE_NOT_READY;
     }
 
     if (dpout.dpsjson) {

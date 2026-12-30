@@ -158,9 +158,15 @@ typedef struct mqtt_subscribe_handle {
 
 typedef void (*mqtt_publish_notify_cb_t)(int result, void *user_data);
 
+/* Internal snapshot check under the publish-list lock, on admission and
+ * before replay. Must not publish, wait for I/O or call application code. */
+typedef bool (*mqtt_publish_check_cb_t)(void *user_data);
+
 typedef struct mqtt_publish_handle {
     struct mqtt_publish_handle *next;
     uint16_t msgid;
+    /* Packet IDs are scoped to one connection. */
+    uint32_t epoch;
     /* Absolute deadline on the millisecond uptime clock
      * (core_system_get_millisecond), so a cloud time sync cannot move it. */
     uint64_t timeout;
@@ -169,6 +175,7 @@ typedef struct mqtt_publish_handle {
     size_t payload_length;
     mqtt_publish_notify_cb_t cb;
     void *user_data;
+    mqtt_publish_check_cb_t check;
 } mqtt_publish_handle_t;
 
 typedef struct {
@@ -182,6 +189,8 @@ typedef struct {
      * user callback. */
     MUTEX_HANDLE publish_mutex;
     uint32_t publish_count;
+    /* Queue users may still be about to acquire publish_mutex at shutdown. */
+    uint32_t publish_users;
     BackoffAlgorithmContext_t backoff_algorithm;
     uint32_t sequence_in;
     uint32_t sequence_out;
@@ -281,6 +290,9 @@ int tuya_mqtt_destory(tuya_mqtt_context_t *context);
  * @return `true` if the MQTT connection is established, `false` otherwise.
  */
 bool tuya_mqtt_connected(tuya_mqtt_context_t *context);
+
+/** True during normal operation and reconnects, false after an explicit stop. */
+bool tuya_mqtt_is_running(tuya_mqtt_context_t *context);
 
 /**
  * @brief Returns a counter that increases on every successful MQTT CONNECT.
@@ -384,6 +396,11 @@ int tuya_mqtt_protocol_data_publish_common(tuya_mqtt_context_t *context, uint16_
                                            uint16_t length, mqtt_publish_notify_cb_t cb, void *user_data,
                                            int timeout_ms, bool async);
 
+/* Asynchronous publish with an optional last-moment snapshot check. */
+int tuya_mqtt_protocol_data_enqueue(tuya_mqtt_context_t *context, uint16_t protocol_id, const uint8_t *data,
+                                    uint16_t length, mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms,
+                                    mqtt_publish_check_cb_t check);
+
 /**
  * Publishes MQTT protocol data with a common topic.
  *
@@ -419,7 +436,8 @@ int tuya_mqtt_protocol_data_publish_with_topic_common(tuya_mqtt_context_t *conte
  * complete.
  * @param user_data User data to be passed to the callback function.
  * @param timeout_ms The timeout for the publish operation in milliseconds.
- * @param async Whether to perform the publish operation asynchronously or not.
+ * @param async If true, only enqueue. The loop sends QoS 0 without a callback
+ *              or QoS 1 with a callback. Rejections never invoke the callback.
  * @return 0 on success, or a negative error code on failure.
  */
 int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *topic, const uint8_t *payload,

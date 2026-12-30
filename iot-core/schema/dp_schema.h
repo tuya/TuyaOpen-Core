@@ -305,6 +305,8 @@ typedef struct {
     /** cache status, see dp_pv_stat_t */
     dp_pv_stat_t pv_stat;
     uint8_t uling_cnt;
+    /* Only the most recent report can acknowledge this cached value. */
+    uint32_t report_generation;
     /** see DP_REPT_FLOW_CTRL */
     // DP_REPT_FLOW_CTRL rept_flow_ctrl;
     /** time stamp for dp sync */
@@ -333,6 +335,7 @@ typedef struct {
     dp_prop_actv_t actv;
     /** exclusive access to dp */
     MUTEX_HANDLE mutex;
+    uint32_t report_generation;
     /** count of dp */
     uint8_t num;
     /** dp info */
@@ -379,6 +382,7 @@ typedef struct {
     uint16_t len;
     uint16_t timelen;
     dp_schema_t *schema;
+    uint32_t generation;
     uint8_t dpid[0];
 } dp_rept_valid_t;
 
@@ -395,6 +399,9 @@ typedef void (*dp_recv_cb_t)(dp_type_t type, void *dp_data, void *user_data);
  * @return A pointer to the found DP node, or NULL if not found.
  */
 dp_node_t *dp_node_find(dp_schema_t *schema, int id);
+
+/** Whether at least one locally reported object DP still needs a cloud ACK. */
+bool dp_schema_has_pending_reports(dp_schema_t *schema);
 
 /**
  * Finds a DP node by device ID and ID.

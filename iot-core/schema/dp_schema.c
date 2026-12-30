@@ -453,8 +453,6 @@ int dp_data_recv_parse(dp_recv_msg_t *msg, dp_recv_cb_t dp_recv_cb)
             break;
         }
 
-        dpnode->pv_stat = PV_STAT_LOCAL;
-
         switch (dpnode->desc.prop_tp) {
         case PROP_BOOL: {
             if (!cJSON_IsBool(item)) {
@@ -513,6 +511,10 @@ int dp_data_recv_parse(dp_recv_msg_t *msg, dp_recv_cb_t dp_recv_cb)
             continue;
         }
         } /* end of switch */
+        /* Receiving a command invalidates older ACKs but is not itself an
+         * application report. Do not replay a command the app has not echoed. */
+        dpnode->pv_stat = PV_STAT_LOCAL;
+        dpnode->report_generation = 0;
         dpobj->dps[i].id = dpnode->desc.id;
         dpobj->dps[i].type = dpnode->desc.prop_tp;
         dpobj->dps[i].time_stamp = core_time_get_posix();
@@ -809,6 +811,15 @@ static bool dp_type_check(dp_rept_type_t dp_rept_type, dp_obj_t *dp, dp_node_t *
     return TRUE;
 }
 
+/* Called with the schema locked. Zero is reserved for unreported values. */
+static uint32_t next_report_generation(dp_schema_t *schema)
+{
+    if (++schema->report_generation == 0) {
+        ++schema->report_generation;
+    }
+    return schema->report_generation;
+}
+
 /**
  * @brief Performs a validity check on the given data point (DP) repetition.
  *
@@ -827,6 +838,7 @@ int dp_rept_valid_check(dp_schema_t *schema, dp_rept_in_t *dpin, dp_rept_valid_t
     int i;
 
     core_mutex_lock(schema->mutex);
+    dpvalid->generation = next_report_generation(schema);
     for (i = 0; i < dpin->dpscnt; i++) {
         dp_obj_t *dp = &(dpin->dps[i]);
         dp_node_t *dpnode = dp_node_find(schema, dp->id);
@@ -887,6 +899,7 @@ int dp_rept_valid_check(dp_schema_t *schema, dp_rept_in_t *dpin, dp_rept_valid_t
         if (dp->time_stamp) {
             dpvalid->timelen += 30;
         }
+        dpnode->report_generation = dpvalid->generation;
         dpvalid->dpid[dpvalid->num++] = dp->id;
     }
     core_mutex_unlock(schema->mutex);
@@ -1168,6 +1181,25 @@ static int dp_obj_json_create(cJSON *root, dp_node_t *dpnode)
     return length;
 }
 
+static bool dp_sync_pending(const dp_node_t *node)
+{
+    return node->desc.type == T_OBJ && node->pv_stat == PV_STAT_LOCAL && node->report_generation != 0;
+}
+
+bool dp_schema_has_pending_reports(dp_schema_t *schema)
+{
+    bool pending = false;
+    core_mutex_lock(schema->mutex);
+    for (int i = 0; i < schema->num; ++i) {
+        if (dp_sync_pending(&schema->node[i])) {
+            pending = true;
+            break;
+        }
+    }
+    core_mutex_unlock(schema->mutex);
+    return pending;
+}
+
 /**
  * @brief Dumps the status of a device object to a local JSON string.
  *
@@ -1192,7 +1224,11 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
     int i;
     size_t length = 0;
     dp_schema_t *schema = dp_schema_find(devid);
+    if (!schema) {
+        return OPRT_INVALID_PARM;
+    }
     uint8_t dp_stat_local_num = 0;
+    core_mutex_lock(schema->mutex);
 
     for (i = 0; i < schema->num; i++) {
         dp_node_t *dpnode = &(schema->node[i]);
@@ -1200,29 +1236,33 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
             PR_DEBUG("dpnode NULL");
             break;
         }
-        if (T_OBJ == dpnode->desc.type && PV_STAT_CLOUD != dpnode->pv_stat) {
+        if (dp_sync_pending(dpnode)) {
             dp_stat_local_num++;
             continue;
         }
     }
 
     if (0 == dp_stat_local_num) {
+        core_mutex_unlock(schema->mutex);
         return OPRT_OK;
     }
 
     cJSON *cjson = cJSON_CreateObject();
     if (NULL == cjson) {
         PR_ERR("json err");
+        core_mutex_unlock(schema->mutex);
         return OPRT_MALLOC_FAILED;
     }
 
     dp_rept_valid_t *dpvaild = core_malloc(sizeof(dp_rept_valid_t) + sizeof(uint8_t) * dp_stat_local_num);
     if (NULL == dpvaild) {
         cJSON_Delete(cjson);
+        core_mutex_unlock(schema->mutex);
         return OPRT_MALLOC_FAILED;
     }
     memset(dpvaild, 0, sizeof(dp_rept_valid_t) + sizeof(uint8_t) * dp_stat_local_num);
     dpvaild->schema = schema;
+    dpvaild->generation = next_report_generation(schema);
 
     for (i = 0; i < schema->num; i++) {
         dp_node_t *dpnode = &(schema->node[i]);
@@ -1230,15 +1270,17 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
             PR_DEBUG("dpnode NULL");
             break;
         }
-        if (T_OBJ != dpnode->desc.type || PV_STAT_CLOUD == dpnode->pv_stat) {
+        if (!dp_sync_pending(dpnode)) {
             continue;
         }
         if (dpvaild->num < dp_stat_local_num) {
+            dpnode->report_generation = dpvaild->generation;
             dpvaild->dpid[dpvaild->num++] = dpnode->desc.id;
             length += dp_obj_json_create(cjson, dpnode);
         }
     }
 
+    core_mutex_unlock(schema->mutex);
     if (length == 0) {
         PR_DEBUG("Nothing To Pack");
         cJSON_Delete(cjson);
@@ -1267,6 +1309,10 @@ int dp_obj_dump_stat_local_json(char *devid, dp_rept_valid_t **outdpvalid, char 
         cJSON_free(jsonstr);
     }
 
+    if (!out) {
+        core_free(dpvaild);
+        return OPRT_MALLOC_FAILED;
+    }
     if (outjson) {
         *outjson = out;
     } else {

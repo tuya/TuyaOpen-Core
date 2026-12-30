@@ -12,9 +12,9 @@
  * tuya_sock_loop_init() allocates the table, creates the queue and starts
  * the "lan_sock_loop" thread. Each iteration takes at most one queued reader
  * update, runs every reader's pre_select hook, and, when at least one
- * descriptor is registered, calls core_net_select() on the read and exception
- * sets with a one-second timeout. Exception descriptors invoke their err
- * hook, readable descriptors their read hook, and the loop ends when
+ * descriptor is registered, polls for input, errors and pending writes.
+ * A backlog shortens the wait between batches. Reads run before outstanding
+ * writes resume on writable descriptors. The loop ends when
  * tuya_sock_loop_disable() clears the terminate flag; each reader's quit hook
  * then runs before the resources are released and tuya_lan_exit() is called.
  *
@@ -57,13 +57,16 @@ static uint32_t __ty_sock_get_reader_num(void)
     return (LAN_UDP_READER_CNT + tuya_lan_get_client_num());
 }
 
-static void __sock_table_set_fds(TUYA_FD_SET_T *rfds, TUYA_FD_SET_T *efds)
+static void __sock_table_set_fds(TUYA_FD_SET_T *rfds, TUYA_FD_SET_T *wfds, TUYA_FD_SET_T *efds)
 {
     int idx;
     for (idx = 0; idx < __ty_sock_get_reader_num(); idx++) {
         if (g_sloop->readers[idx].sock >= 0) {
             core_net_fd_set(g_sloop->readers[idx].sock, rfds);
             core_net_fd_set(g_sloop->readers[idx].sock, efds);
+            if (tuya_lan_tx_poll(g_sloop->readers[idx].sock, false)) {
+                core_net_fd_set(g_sloop->readers[idx].sock, wfds);
+            }
         }
     }
 }
@@ -177,21 +180,45 @@ void __ty_del_sock_reader(int sock)
     return;
 }
 
+static void __sock_dispatch(TUYA_FD_SET_T *rfds, TUYA_FD_SET_T *wfds, TUYA_FD_SET_T *efds)
+{
+    /* Finish all reads before resuming any stalled writer. A descriptor
+     * may be ready for both directions in the same select call. */
+    for (uint32_t i = 0; i < __ty_sock_get_reader_num(); ++i) {
+        sloop_sock_t *reader = &g_sloop->readers[i];
+        if (reader->sock < 0) {
+            continue;
+        }
+        if (core_net_fd_isset(reader->sock, efds)) {
+            if (reader->err) {
+                reader->err(reader->sock);
+            }
+        } else if (reader->read && core_net_fd_isset(reader->sock, rfds)) {
+            reader->read(reader->sock);
+        }
+    }
+    for (uint32_t i = 0; i < __ty_sock_get_reader_num(); ++i) {
+        int fd = g_sloop->readers[i].sock;
+        if (fd >= 0 && core_net_fd_isset(fd, wfds) && !core_net_fd_isset(fd, efds)) {
+            tuya_lan_tx_poll(fd, true);
+        }
+    }
+}
+
 void tuya_sock_loop_run(void *data)
 {
     int actv_cnt = 0;
     int idx = 0;
-    TUYA_FD_SET_T *rfds, *efds;
+    TUYA_FD_SET_T *rfds, *wfds, *efds;
     sloop_sock_t queue_data = {0};
 
     rfds = core_malloc(sizeof(TUYA_FD_SET_T));
     efds = core_malloc(sizeof(TUYA_FD_SET_T));
-    if (rfds == NULL || efds == NULL) {
+    wfds = core_malloc(sizeof(TUYA_FD_SET_T));
+    if (rfds == NULL || wfds == NULL || efds == NULL) {
         PR_ERR("malloc err");
         goto Err;
     }
-    memset(rfds, 0, sizeof(TUYA_FD_SET_T));
-    memset(efds, 0, sizeof(TUYA_FD_SET_T));
 
     // while (tuya_get_sock_loop_terminate() &&
     // core_thread_get_state(g_sloop->thread) == THREAD_STATE_RUNNING) {
@@ -214,51 +241,21 @@ void tuya_sock_loop_run(void *data)
             continue;
         }
 
+        bool more = tuya_lan_dp_report_flush();
         core_net_fd_zero(rfds);
+        core_net_fd_zero(wfds);
         core_net_fd_zero(efds);
-        __sock_table_set_fds(rfds, efds);
-        actv_cnt = core_net_select(g_sloop->max_sock + 1, rfds, NULL, efds, 1 * 1000);
+        __sock_table_set_fds(rfds, wfds, efds);
+        /* Zero means wait forever. Give reads a turn between queued batches. */
+        int timeout_ms = more ? 1 : (tuya_lan_is_connected() ? 100 : 1000);
+        actv_cnt = core_net_select(g_sloop->max_sock + 1, rfds, wfds, efds, timeout_ms);
         if (actv_cnt < 0) {
             PR_ERR("errno:%d", core_net_get_errno());
             __sock_select_err_handle();
             core_system_sleep(1000);
             continue;
-        } else if (actv_cnt == 0) {
-            continue;
-        } else {
-            for (idx = 0; idx < __ty_sock_get_reader_num(); idx++) {
-                if (g_sloop->readers[idx].sock >= 0) {
-                    if (0 == core_net_fd_isset(g_sloop->readers[idx].sock, efds)) {
-                        continue;
-                    }
-                    if (g_sloop->readers[idx].err) {
-                        PR_ERR("socket err:%d, sock:%d, idx:%d", core_net_get_errno(), g_sloop->readers[idx].sock, idx);
-                        g_sloop->readers[idx].err(g_sloop->readers[idx].sock);
-                    }
-                    actv_cnt--;
-                    if (0 == actv_cnt) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (0 == actv_cnt) {
-            continue;
-        }
-
-        for (idx = 0; idx < __ty_sock_get_reader_num(); idx++) {
-            if (g_sloop->readers[idx].sock >= 0) {
-                if (core_net_fd_isset(g_sloop->readers[idx].sock, rfds)) {
-                    if (g_sloop->readers[idx].read) {
-                        g_sloop->readers[idx].read(g_sloop->readers[idx].sock);
-                        actv_cnt--;
-                        if (0 == actv_cnt) {
-                            break;
-                        }
-                    }
-                }
-            }
+        } else if (actv_cnt > 0) {
+            __sock_dispatch(rfds, wfds, efds);
         }
     }
 
@@ -274,6 +271,9 @@ Err:
     }
     if (efds) {
         core_free(efds);
+    }
+    if (wfds) {
+        core_free(wfds);
     }
 
     tuya_lan_exit();

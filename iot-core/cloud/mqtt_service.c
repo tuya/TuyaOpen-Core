@@ -40,6 +40,11 @@
 #define MQTT_PUBLISH_QUEUE_MAX (32U)
 #endif
 
+/* Bound the work between receive passes. A single TLS write can exceed
+ * the time budget, so check it before starting another publish. */
+#define MQTT_PUBLISH_BATCH_MAX 4U
+#define MQTT_PUBLISH_BATCH_MS  20U
+
 static void on_subscribe_message_default(uint16_t msgid, const mqtt_client_message_t *msg, void *userdata);
 
 static void mqtt_publish_handle_free(mqtt_publish_handle_t *entry)
@@ -54,6 +59,21 @@ static void mqtt_publish_handle_free(mqtt_publish_handle_t *entry)
         core_free(entry->payload);
     }
     core_free(entry);
+}
+
+/* Callbacks may enqueue new publishes. Always detach the list first. */
+static void mqtt_publish_complete(mqtt_publish_handle_t *list, int result)
+{
+    while (list != NULL) {
+        mqtt_publish_handle_t *entry = list;
+        list = entry->next;
+        if (entry->cb != NULL) {
+            entry->cb(result, entry->user_data);
+        } else if (result == OPRT_TIMEOUT) {
+            PR_WARN("queued MQTT QoS 0 publish expired");
+        }
+        mqtt_publish_handle_free(entry);
+    }
 }
 
 static void mqtt_publish_list_clear(tuya_mqtt_context_t *context, int result)
@@ -74,14 +94,7 @@ static void mqtt_publish_list_clear(tuya_mqtt_context_t *context, int result)
         core_mutex_unlock(context->publish_mutex);
     }
 
-    while (list != NULL) {
-        mqtt_publish_handle_t *entry = list;
-        list = entry->next;
-        if (entry->cb != NULL) {
-            entry->cb(result, entry->user_data);
-        }
-        mqtt_publish_handle_free(entry);
-    }
+    mqtt_publish_complete(list, result);
 }
 
 typedef struct {
@@ -222,7 +235,7 @@ int tuya_mqtt_subscribe_message_callback_register(tuya_mqtt_context_t *context, 
  * read by the cloud task. Access them with atomics so TSan/lock-free readers
  * see a consistent value. */
 #define MQTT_IS_INITED(c)          __atomic_load_n(&(c)->is_inited, __ATOMIC_ACQUIRE)
-#define MQTT_SET_INITED(c, v)      __atomic_store_n(&(c)->is_inited, (v), __ATOMIC_RELEASE)
+#define MQTT_SET_INITED(c, v)      __atomic_store_n(&(c)->is_inited, (v), __ATOMIC_SEQ_CST)
 #define MQTT_MANUAL_DISC(c)        __atomic_load_n(&(c)->manual_disconnect, __ATOMIC_ACQUIRE)
 #define MQTT_SET_MANUAL_DISC(c, v) __atomic_store_n(&(c)->manual_disconnect, (v), __ATOMIC_RELEASE)
 #define MQTT_IS_CONNECTED(c)       __atomic_load_n(&(c)->is_connected, __ATOMIC_ACQUIRE)
@@ -364,10 +377,9 @@ static void mqtt_client_connected_cb(void *client, void *userdata)
     tuya_mqtt_subscribe_message_callback_register(context, context->signature.topic_in, on_subscribe_message_default,
                                                   userdata);
     PR_DEBUG("SUBSCRIBE sent for topic %s to broker.", context->signature.topic_in);
-    MQTT_SET_CONNECTED(context, true);
-    /* Signal the new link before any user callback so a consumer that saves
-     * the epoch in on_connected never sees a stale value. */
+    /* Publish the new epoch before producers can observe the new link. */
     (void)MQTT_BUMP_CONN_EPOCH(context);
+    MQTT_SET_CONNECTED(context, true);
     if (context->on_connected) {
         context->on_connected(context, context->user_data);
     }
@@ -380,17 +392,8 @@ static void mqtt_client_disconnected_cb(void *client, void *userdata)
     PR_INFO("mqtt client disconnected!");
     MQTT_SET_CONNECTED(context, false);
 
-    /* The broker forgot our in-flight QoS1 publishes with the old session.
-     * Clear their msgids so the event loop republishes them after reconnect;
-     * entries currently inside mqtt_client_publish() are left alone. */
-    if (context->publish_mutex != NULL) {
-        core_mutex_lock(context->publish_mutex);
-        for (mqtt_publish_handle_t *entry = context->publish_list; entry != NULL; entry = entry->next) {
-            entry->msgid = 0;
-        }
-        core_mutex_unlock(context->publish_mutex);
-    }
-
+    /* Keep the previous packet IDs until the next epoch. Clearing them
+     * here could move a concurrent write ahead of earlier pending frames. */
     if (context->on_disconnect) {
         context->on_disconnect(context, context->user_data);
     }
@@ -418,6 +421,7 @@ static void mqtt_client_puback_cb(void *client, uint16_t msgid, void *userdata)
     client = client;
     tuya_mqtt_context_t *context = (tuya_mqtt_context_t *)userdata;
     mqtt_publish_handle_t *entry = NULL;
+    uint64_t received = core_system_get_millisecond();
     PR_DEBUG("PUBACK ID:%d", msgid);
 
     /* Unlink under the list lock; invoke the user callback after unlocking
@@ -427,7 +431,7 @@ static void mqtt_client_puback_cb(void *client, uint16_t msgid, void *userdata)
     }
     mqtt_publish_handle_t **next_handle = &context->publish_list;
     for (; *next_handle; next_handle = &(*next_handle)->next) {
-        if (msgid == (*next_handle)->msgid) {
+        if (msgid && msgid == (*next_handle)->msgid && (*next_handle)->epoch == MQTT_CONN_EPOCH(context)) {
             entry = *next_handle;
             *next_handle = entry->next;
             if (context->publish_count > 0) {
@@ -442,7 +446,8 @@ static void mqtt_client_puback_cb(void *client, uint16_t msgid, void *userdata)
 
     if (entry != NULL) {
         if (entry->cb != NULL) {
-            entry->cb(OPRT_OK, entry->user_data);
+            /* Deadline is exclusive even if the expiry sweep has not run yet. */
+            entry->cb(received >= entry->timeout ? OPRT_TIMEOUT : OPRT_OK, entry->user_data);
         }
         mqtt_publish_handle_free(entry);
     }
@@ -778,6 +783,35 @@ int tuya_mqtt_protocol_unregister_all(tuya_mqtt_context_t *context)
     return OPRT_OK;
 }
 
+/* Pair the reference and the init flag with destroy's store and wait. A
+ * producer copying a payload may reach this point after shutdown started.
+ * No reference is held during cloud I/O or a user callback. */
+static bool mqtt_publish_lock(tuya_mqtt_context_t *context)
+{
+    __atomic_add_fetch(&context->publish_users, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&context->is_inited, __ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&context->publish_users, 1, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    core_mutex_lock(context->publish_mutex);
+    return true;
+}
+
+static void mqtt_publish_release(tuya_mqtt_context_t *context, bool wake)
+{
+    core_mutex_unlock(context->publish_mutex);
+    /* Keep the client alive until the local notification is complete. */
+    if (wake) {
+        mqtt_client_wake(context->mqtt_client);
+    }
+    __atomic_sub_fetch(&context->publish_users, 1, __ATOMIC_SEQ_CST);
+}
+
+static void mqtt_publish_unlock(tuya_mqtt_context_t *context)
+{
+    mqtt_publish_release(context, false);
+}
+
 /**
  * Publishes a message to an MQTT topic using the Tuya MQTT client.
  *
@@ -793,16 +827,19 @@ int tuya_mqtt_protocol_unregister_all(tuya_mqtt_context_t *context)
  *
  * @return 0 on success, or a negative error code on failure.
  */
-int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *topic, const uint8_t *payload,
-                                    size_t payload_length, mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms,
-                                    bool async)
+static int mqtt_publish(tuya_mqtt_context_t *context, const char *topic, const uint8_t *payload, size_t payload_length,
+                        mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms, bool async,
+                        mqtt_publish_check_cb_t check)
 {
-    if (context == NULL || MQTT_IS_INITED(context) == false || topic == NULL || payload == NULL ||
-        (cb == NULL && async == true)) {
+    if (context == NULL || MQTT_IS_INITED(context) == false || topic == NULL || payload == NULL) {
         return OPRT_INVALID_PARM;
     }
 
-    if (cb == NULL) {
+    if (async && (!MQTT_IS_CONNECTED(context) || MQTT_MANUAL_DISC(context))) {
+        return OPRT_COM_ERROR;
+    }
+
+    if (!async && cb == NULL) {
         if (MQTT_IS_CONNECTED(context) == false) {
             return OPRT_COM_ERROR;
         }
@@ -815,15 +852,13 @@ int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *to
         return OPRT_OK;
     }
 
-    /* Fail fast if the pending QoS 1 queue is already at capacity. */
-    if (context->publish_mutex != NULL) {
-        core_mutex_lock(context->publish_mutex);
-        bool full = (context->publish_count >= MQTT_PUBLISH_QUEUE_MAX);
-        core_mutex_unlock(context->publish_mutex);
-        if (full) {
-            PR_ERR("mqtt publish queue full (%u)", (unsigned int)MQTT_PUBLISH_QUEUE_MAX);
-            return OPRT_EXCEED_UPPER_LIMIT;
-        }
+    if (!mqtt_publish_lock(context)) {
+        return OPRT_COM_ERROR;
+    }
+    bool full = context->publish_count >= MQTT_PUBLISH_QUEUE_MAX;
+    mqtt_publish_unlock(context);
+    if (full) {
+        return OPRT_EXCEED_UPPER_LIMIT;
     }
 
     mqtt_publish_handle_t *handle = core_calloc(1, sizeof(mqtt_publish_handle_t));
@@ -841,6 +876,8 @@ int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *to
     handle->timeout = (uint64_t)core_system_get_millisecond() +
                       (uint64_t)((timeout_ms > 0) ? timeout_ms : 5000);
     handle->cb = cb;
+    handle->check = check;
+    handle->epoch = MQTT_CONN_EPOCH(context);
     handle->user_data = user_data;
     handle->payload_length = payload_length;
     if (payload_length > 0) {
@@ -857,37 +894,30 @@ int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *to
         handle->msgid = mqtt_client_publish(context->mqtt_client, handle->topic, handle->payload,
                                             handle->payload_length, MQTT_QOS_1);
         tuya_dev_evt_notify(DEV_EVT_MQTT_PUBLISH, ACTION_AFTER, NULL);
-    } else if (MQTT_IS_CONNECTED(context)) {
-        /* The receive loop can now sleep up to MQTT_IDLE_POLL_MS in the
-         * lock-free poll. An async entry that waited for the next loop
-         * iteration would delay DP by up to a period, so publish it here.
-         * NOTE: this takes the MQTT lock on the caller thread and can block
-         * up to the TLS write timeout; without a platform wakeup primitive it
-         * is the price of removing the poll-period delay. If the link drops
-         * meanwhile (msgid 0) the loop's drain republishes it. */
-        handle->msgid = mqtt_client_publish(context->mqtt_client, handle->topic, handle->payload,
-                                            handle->payload_length, MQTT_QOS_1);
     }
 
-    /* Append under the list lock: the event loop walks and unlinks the same
-     * list, and a PUBACK callback may remove an entry at any time. */
-    if (context->publish_mutex != NULL) {
-        core_mutex_lock(context->publish_mutex);
+    /* Recheck both state and capacity after allocation. */
+    if (!mqtt_publish_lock(context)) {
+        mqtt_publish_handle_free(handle);
+        return OPRT_COM_ERROR;
     }
-    if (MQTT_IS_INITED(context) == false) {
-        if (context->publish_mutex != NULL) {
-            core_mutex_unlock(context->publish_mutex);
-        }
+    if (!tuya_mqtt_is_running(context) || (async && !MQTT_IS_CONNECTED(context))) {
+        mqtt_publish_unlock(context);
         mqtt_publish_handle_free(handle);
         return OPRT_COM_ERROR;
     }
     if (context->publish_count >= MQTT_PUBLISH_QUEUE_MAX) {
-        if (context->publish_mutex != NULL) {
-            core_mutex_unlock(context->publish_mutex);
-        }
-        PR_ERR("mqtt publish queue full (%u)", (unsigned int)context->publish_count);
+        mqtt_publish_unlock(context);
         mqtt_publish_handle_free(handle);
         return OPRT_EXCEED_UPPER_LIMIT;
+    }
+    /* Serialize the version check with insertion, not packet construction.
+     * A newer producer can update its cache concurrently, but cannot enqueue
+     * ahead of this entry after the check has passed. */
+    if (check && !check(user_data)) {
+        mqtt_publish_unlock(context);
+        mqtt_publish_handle_free(handle);
+        return OPRT_RESOURCE_NOT_READY;
     }
     if (context->publish_list == NULL) {
         context->publish_list = handle;
@@ -899,11 +929,16 @@ int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *to
         last->next = handle;
     }
     context->publish_count++;
-    if (context->publish_mutex != NULL) {
-        core_mutex_unlock(context->publish_mutex);
-    }
+    mqtt_publish_release(context, async);
 
     return OPRT_OK;
+}
+
+int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *topic, const uint8_t *payload,
+                                    size_t payload_length, mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms,
+                                    bool async)
+{
+    return mqtt_publish(context, topic, payload, payload_length, cb, user_data, timeout_ms, async, NULL);
 }
 
 /**
@@ -923,10 +958,9 @@ int tuya_mqtt_client_publish_common(tuya_mqtt_context_t *context, const char *to
  * asynchronously.
  * @return Returns 0 on success, or a negative error code on failure.
  */
-int tuya_mqtt_protocol_data_publish_with_topic_common(tuya_mqtt_context_t *context, const char *topic,
-                                                      uint16_t protocol_id, const uint8_t *data, uint16_t length,
-                                                      mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms,
-                                                      bool async)
+static int mqtt_protocol_publish(tuya_mqtt_context_t *context, const char *topic, uint16_t protocol_id,
+                                 const uint8_t *data, uint16_t length, mqtt_publish_notify_cb_t cb, void *user_data,
+                                 int timeout_ms, bool async, mqtt_publish_check_cb_t check)
 {
     if (context == NULL || MQTT_IS_INITED(context) == false) {
         return OPRT_INVALID_PARM;
@@ -949,10 +983,25 @@ int tuya_mqtt_protocol_data_publish_with_topic_common(tuya_mqtt_context_t *conte
     }
 
     /* mqtt client publish */
-    ret = tuya_mqtt_client_publish_common(context, (const char *)topic, (const uint8_t *)buffer, buffer_len, cb,
-                                          user_data, timeout_ms, async);
+    ret = mqtt_publish(context, topic, (const uint8_t *)buffer, buffer_len, cb, user_data, timeout_ms, async, check);
     core_free(buffer);
     return ret;
+}
+
+int tuya_mqtt_protocol_data_publish_with_topic_common(tuya_mqtt_context_t *context, const char *topic,
+                                                      uint16_t protocol_id, const uint8_t *data, uint16_t length,
+                                                      mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms,
+                                                      bool async)
+{
+    return mqtt_protocol_publish(context, topic, protocol_id, data, length, cb, user_data, timeout_ms, async, NULL);
+}
+
+int tuya_mqtt_protocol_data_enqueue(tuya_mqtt_context_t *context, uint16_t protocol_id, const uint8_t *data,
+                                    uint16_t length, mqtt_publish_notify_cb_t cb, void *user_data, int timeout_ms,
+                                    mqtt_publish_check_cb_t check)
+{
+    return mqtt_protocol_publish(context, context->signature.topic_out, protocol_id, data, length, cb, user_data,
+                                 timeout_ms, true, check);
 }
 
 /**
@@ -1023,6 +1072,151 @@ int tuya_mqtt_protocol_data_publish(tuya_mqtt_context_t *context, uint16_t proto
     return tuya_mqtt_protocol_data_publish_with_topic(context, context->signature.topic_out, protocol_id, data, length);
 }
 
+/* Expiration is independent of FIFO send eligibility, the QoS window and
+ * the send batch budget. Return the earliest surviving absolute deadline. */
+static uint64_t mqtt_publish_expire(tuya_mqtt_context_t *context)
+{
+    uint64_t next = UINT64_MAX;
+    mqtt_publish_handle_t *expired = NULL;
+    mqtt_publish_handle_t **tail = &expired;
+    if (!mqtt_publish_lock(context)) {
+        return next;
+    }
+    uint64_t now = core_system_get_millisecond();
+    mqtt_publish_handle_t **link = &context->publish_list;
+    while (*link) {
+        mqtt_publish_handle_t *entry = *link;
+        if (entry->timeout <= now) {
+            *link = entry->next;
+            entry->next = NULL;
+            *tail = entry;
+            tail = &entry->next;
+            context->publish_count--;
+        } else {
+            if (entry->timeout < next) {
+                next = entry->timeout;
+            }
+            link = &entry->next;
+        }
+    }
+    mqtt_publish_unlock(context);
+    mqtt_publish_complete(expired, OPRT_TIMEOUT);
+    return next;
+}
+
+/* Only the MQTT loop writes queued reports. Keep the slot reserved during
+ * I/O, and put QoS 1 entries back in send order before any newer reports.
+ * The first entry without a current packet ID is next in FIFO order. */
+static uint64_t mqtt_publish_drain(tuya_mqtt_context_t *context)
+{
+    uint64_t next = mqtt_publish_expire(context);
+    if (!mqtt_publish_lock(context)) {
+        return next;
+    }
+    uint32_t budget = context->publish_count;
+    mqtt_publish_unlock(context);
+
+    uint32_t sent = 0;
+    uint64_t start = core_system_get_millisecond();
+    while (budget-- && tuya_mqtt_is_running(context) && MQTT_IS_CONNECTED(context)) {
+        uint64_t now = core_system_get_millisecond();
+        if (now >= next || !mqtt_publish_lock(context)) {
+            break;
+        }
+        uint32_t epoch = MQTT_CONN_EPOCH(context);
+        mqtt_publish_handle_t **link = &context->publish_list;
+        while (*link && (*link)->msgid && (*link)->epoch == epoch) {
+            link = &(*link)->next;
+        }
+        mqtt_publish_handle_t *entry = *link;
+        if (entry == NULL) {
+            mqtt_publish_unlock(context);
+            break;
+        }
+        /* A newer state may already have been acknowledged before the
+         * disconnect. Discard the obsolete snapshot, including mixed
+         * packets, and let DP sync rebuild only the outstanding fields. */
+        bool stale = entry->epoch != epoch && entry->check && !entry->check(entry->user_data);
+        *link = entry->next;
+        if (stale) {
+            context->publish_count--;
+            mqtt_publish_unlock(context);
+            entry->next = NULL;
+            mqtt_publish_complete(entry, OPRT_RESOURCE_NOT_READY);
+            continue;
+        }
+        mqtt_publish_unlock(context);
+
+        /* Never hold the list lock across a TLS write or a user callback. */
+        bool expired = entry->timeout <= now;
+        uint16_t msgid = 0;
+        if (!expired && MQTT_IS_CONNECTED(context)) {
+            tuya_dev_evt_notify(DEV_EVT_MQTT_PUBLISH, ACTION_BEFORE, NULL);
+            msgid = mqtt_client_publish(context->mqtt_client, entry->topic, entry->payload,
+                                        entry->payload_length, entry->cb ? MQTT_QOS_1 : MQTT_QOS_0);
+            tuya_dev_evt_notify(DEV_EVT_MQTT_PUBLISH, ACTION_AFTER, NULL);
+        }
+
+        bool locked = mqtt_publish_lock(context);
+        bool keep = locked && !expired && entry->cb && tuya_mqtt_is_running(context);
+        if (keep) {
+            entry->msgid = msgid;
+            if (msgid) {
+                entry->epoch = epoch;
+            }
+            link = &context->publish_list;
+            while (*link && (*link)->msgid && (*link)->epoch == epoch) {
+                link = &(*link)->next;
+            }
+            entry->next = *link;
+            *link = entry;
+        } else if (locked && context->publish_count) {
+            context->publish_count--;
+        }
+        if (locked) {
+            mqtt_publish_unlock(context);
+        }
+
+        if (!keep) {
+            if (entry->cb) {
+                entry->cb(expired ? OPRT_TIMEOUT : OPRT_COM_ERROR, entry->user_data);
+            } else if (!msgid) {
+                PR_WARN("queued MQTT QoS 0 publish failed or expired");
+            }
+            mqtt_publish_handle_free(entry);
+        }
+        if (!expired) {
+            /* A full QoS window or a failed write leaves the oldest QoS 1
+             * entry first in line. Let the loop service PUBACKs before retrying. */
+            if (!msgid || ++sent >= MQTT_PUBLISH_BATCH_MAX ||
+                core_system_get_millisecond() - start >= MQTT_PUBLISH_BATCH_MS) {
+                break;
+            }
+        }
+    }
+
+    /* A single write can consume the entire remaining timeout. */
+    return core_system_get_millisecond() >= next ? mqtt_publish_expire(context) : next;
+}
+
+/* Keep the reconnect backoff intact but service deadlines during the wait. */
+static void mqtt_reconnect_wait(tuya_mqtt_context_t *context, uint32_t remaining)
+{
+    while (remaining && tuya_mqtt_is_running(context)) {
+        uint64_t next = mqtt_publish_expire(context);
+        uint64_t now = core_system_get_millisecond();
+        if (next <= now) {
+            continue;
+        }
+        uint32_t slice = remaining > 200U ? 200U : remaining;
+        if (next - now < slice) {
+            slice = (uint32_t)(next - now);
+        }
+        core_system_sleep(slice);
+        remaining -= slice;
+    }
+}
+
 /**
  * @brief Executes the MQTT event loop for the Tuya MQTT service.
  *
@@ -1048,6 +1242,10 @@ int tuya_mqtt_loop(tuya_mqtt_context_t *context)
 
     /* reconnect */
     if (MQTT_IS_CONNECTED(context) == false) {
+        mqtt_publish_expire(context);
+        if (!tuya_mqtt_is_running(context)) {
+            return rt;
+        }
         tuya_dev_evt_notify(DEV_EVT_MQTT_CONNECT, ACTION_BEFORE, NULL);
         mqtt_status = mqtt_client_connect(context->mqtt_client);
         tuya_dev_evt_notify(DEV_EVT_MQTT_CONNECT, ACTION_AFTER, NULL);
@@ -1069,7 +1267,7 @@ int tuya_mqtt_loop(tuya_mqtt_context_t *context)
                 PR_WARN("Connection to the MQTT server failed. Retrying "
                         "connection after %hu ms backoff.",
                         (unsigned short)nextRetryBackOff);
-                core_system_sleep(nextRetryBackOff);
+                mqtt_reconnect_wait(context, nextRetryBackOff);
                 return rt;
             }
         } else {
@@ -1083,87 +1281,13 @@ int tuya_mqtt_loop(tuya_mqtt_context_t *context)
         return rt;
     }
 
-    /* Publish async entries and expire timed-out ones. The list lock must not
-     * be held across mqtt_client_publish() (TLS write can take milliseconds)
-     * or a user callback, so collect work under the lock and run it after
-     * unlocking. Unlinked entries are private to this (cloud) thread, so no
-     * other thread can touch them while they are being published. */
-    mqtt_publish_handle_t *expired = NULL;
-    mqtt_publish_handle_t *to_publish = NULL;
-    uint64_t now_ms = core_system_get_millisecond();
-
-    if (context->publish_mutex != NULL) {
-        core_mutex_lock(context->publish_mutex);
-    }
-    mqtt_publish_handle_t **next_handle = &context->publish_list;
-    while (*next_handle) {
-        mqtt_publish_handle_t *entry = *next_handle;
-
-        if (entry->timeout <= now_ms) {
-            *next_handle = entry->next;
-            if (context->publish_count > 0) {
-                context->publish_count--;
-            }
-            entry->next = expired;
-            expired = entry;
-            continue;
-        }
-
-        if (entry->msgid <= 0) {
-            *next_handle = entry->next;
-            if (context->publish_count > 0) {
-                context->publish_count--;
-            }
-            entry->next = to_publish;
-            to_publish = entry;
-            continue;
-        }
-        next_handle = &entry->next;
-    }
-    if (context->publish_mutex != NULL) {
-        core_mutex_unlock(context->publish_mutex);
-    }
-
-    while (to_publish != NULL) {
-        mqtt_publish_handle_t *entry = to_publish;
-        bool keep = false;
-
-        to_publish = entry->next;
-        uint16_t msgid = mqtt_client_publish(context->mqtt_client, entry->topic, entry->payload,
-                                             entry->payload_length, MQTT_QOS_1);
-        if (context->publish_mutex != NULL) {
-            core_mutex_lock(context->publish_mutex);
-        }
-        if (MQTT_IS_INITED(context) && !MQTT_MANUAL_DISC(context)) {
-            entry->msgid = msgid;
-            entry->next = context->publish_list;
-            context->publish_list = entry;
-            context->publish_count++;
-            keep = true;
-        }
-        if (context->publish_mutex != NULL) {
-            core_mutex_unlock(context->publish_mutex);
-        }
-        if (!keep) {
-            if (entry->cb != NULL) {
-                entry->cb(OPRT_COM_ERROR, entry->user_data);
-            }
-            mqtt_publish_handle_free(entry);
+    uint64_t deadline = mqtt_publish_drain(context);
+    if (tuya_mqtt_is_running(context)) {
+        mqtt_client_yield_until(context->mqtt_client, deadline);
+        if (core_system_get_millisecond() >= deadline) {
+            mqtt_publish_expire(context);
         }
     }
-
-    while (expired != NULL) {
-        mqtt_publish_handle_t *entry = expired;
-
-        expired = entry->next;
-        if (entry->cb != NULL) {
-            entry->cb(OPRT_TIMEOUT, entry->user_data);
-        }
-        mqtt_publish_handle_free(entry);
-    }
-
-    /* yield */
-    mqtt_client_yield(context->mqtt_client);
 
     return rt;
 }
@@ -1187,6 +1311,9 @@ int tuya_mqtt_destory(tuya_mqtt_context_t *context)
      * being torn down. */
     MQTT_SET_MANUAL_DISC(context, true);
     MQTT_SET_INITED(context, false);
+    while (__atomic_load_n(&context->publish_users, __ATOMIC_SEQ_CST)) {
+        core_system_sleep(1);
+    }
 
     mqtt_client_status_t mqtt_status = MQTT_STATUS_SUCCESS;
     if (context->mqtt_client) {
@@ -1233,6 +1360,11 @@ bool tuya_mqtt_connected(tuya_mqtt_context_t *context)
         return false;
     }
     return MQTT_IS_CONNECTED(context);
+}
+
+bool tuya_mqtt_is_running(tuya_mqtt_context_t *context)
+{
+    return context && MQTT_IS_INITED(context) && !MQTT_MANUAL_DISC(context);
 }
 
 uint32_t tuya_mqtt_conn_epoch(tuya_mqtt_context_t *context)
