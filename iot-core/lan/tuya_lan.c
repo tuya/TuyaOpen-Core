@@ -943,7 +943,12 @@ static void lan_protocol_process(lan_mgr_t *lan, lan_session_t *session, lpv35_f
         }
         PR_DEBUG("Rev TP CMD. Send to User,Lan Ver 3.5");
         describe = NULL;
-        tuya_iot_dp_parse(lan->iot_client, DP_CMD_LAN, data_json);
+        op_ret = tuya_iot_dp_parse(lan->iot_client, DP_CMD_LAN, data_json);
+        if (op_ret != OPRT_OK) {
+            cJSON_Delete(data_json);
+            PR_WARN("LAN DP command rejected: %d", op_ret);
+            describe = "command queue unavailable";
+        }
 
     FRM_TP_CMD_ERR:
         lan_send(session, frame->sequence, frame->type, 1, (uint8_t *)describe, describe ? strlen(describe) : 0, true);

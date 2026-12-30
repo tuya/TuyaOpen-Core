@@ -77,7 +77,8 @@ static void dp_sync_cb(int result, void *user_data)
             }
         }
         core_mutex_unlock(schema->mutex);
-    } else if (tuya_mqtt_is_running(&client->mqctx)) {
+    } else if (tuya_mqtt_is_running(&client->mqctx) && result != OPRT_RESOURCE_NOT_READY) {
+        /* A superseded replay already has the reconnect sync scheduled. */
         tuya_iot_dp_sync_start(client, 5);
     }
 
@@ -267,7 +268,12 @@ int tuya_iot_dp_parse(tuya_iot_client_t *client, dp_cmd_type_t cmd_tp, cJSON *cm
     msg->data_js = cmd_js;
     msg->user_data = client;
 
-    return core_workq_schedule(WORKQ_HIGHTPRI, tuya_iot_dp_parse_on_worq, msg);
+    int ret = core_workq_schedule(WORKQ_HIGHTPRI, tuya_iot_dp_parse_on_worq, msg);
+    if (ret != OPRT_OK) {
+        /* cmd_js still belongs to the caller on rejection. */
+        core_free(msg);
+    }
+    return ret;
 }
 
 /**
@@ -543,7 +549,8 @@ int tuya_iot_dp_raw_report(tuya_iot_client_t *client, const char *devid, dp_raw_
         return OPRT_BUFFER_NOT_ENOUGH;
     }
 
-    if (tuya_lan_is_connected()) {
+    bool lan_connected = tuya_lan_is_connected();
+    if (lan_connected) {
         char *out = NULL;
         ret = dp_rept_json_append(schema, dpout.dpsjson, NULL, NULL, 0, &out);
         if (ret == OPRT_OK) {
@@ -557,6 +564,9 @@ int tuya_iot_dp_raw_report(tuya_iot_client_t *client, const char *devid, dp_raw_
         if (mqtt_ret != OPRT_OK) {
             ret = mqtt_ret;
         }
+    } else if (!lan_connected) {
+        /* Raw events have no state cache to replay on reconnect. */
+        ret = OPRT_RESOURCE_NOT_READY;
     }
 
     if (dpout.dpsjson) {

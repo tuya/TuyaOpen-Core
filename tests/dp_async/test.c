@@ -31,7 +31,7 @@ static TIME_MS sync_due;
 static WORKQUEUE_CB sync_cb;
 static WORKQUEUE_CB worker;
 static void *work_arg;
-static int schedule_ret;
+static int schedule_ret, command_ret;
 static WORKQUEUE_CB dispatch;
 static void *command;
 static int echoes;
@@ -94,6 +94,9 @@ int core_workq_cancel_delayed(DELAYED_WORK_HANDLE handle)
 int core_workq_schedule(WORKQ_SERVICE_E service, WORKQUEUE_CB cb, void *arg)
 {
     if (service == WORKQ_HIGHTPRI) {
+        if (command_ret) {
+            return command_ret;
+        }
         assert(!dispatch);
         dispatch = cb;
         command = arg;
@@ -112,7 +115,9 @@ static int writes, lan_writes, ble_writes;
 static unsigned write_ms;
 void test_mqtt_window(void);
 static bool fail_write;
-static bool stall_write;
+static bool stall_write, stall_radio;
+static int radio_frames;
+static bool radio_data[BLE_DP_QUEUE_SIZE + 1];
 static bool stall_pack;
 static pthread_barrier_t entered, resume;
 static char sent[96][192];
@@ -209,7 +214,10 @@ uint8_t tuya_ble_encryption(ble_crypto_param_t *p, uint8_t mode, uint8_t *iv, ui
                             uint32_t *out_len, uint8_t *out)
 {
     assert(len >= 17);
-    if (ble_writes == 0) {
+    if (stall_radio) {
+        assert(radio_frames < BLE_DP_QUEUE_SIZE + 1);
+        radio_data[radio_frames++] = in[len - 3];
+    } else if (ble_writes == 0) {
         assert(in[len - 3] == 1); /* Switch turned on */
     } else {
         assert(!memcmp(in + len - 5, "abc", 3));
@@ -222,6 +230,11 @@ int core_ble_server_common_send(CORE_BLE_DATA_T *data)
 {
     assert(data->len && pthread_mutex_trylock((pthread_mutex_t *)s_ble_send_lock) == EBUSY);
     ++ble_writes;
+    if (stall_radio && radio_frames == 1) {
+        pthread_barrier_wait(&entered);
+        pthread_barrier_wait(&resume);
+        return OPRT_COM_ERROR;
+    }
     return OPRT_OK;
 }
 
@@ -314,29 +327,32 @@ static void test_mqtt(dp_schema_t *schema)
     assert(strstr(sent[3], ":true") && strstr(sent[4], ":false"));
     mqtt_client_disconnected_cb(NULL, mq);
     assert(tuya_iot_dp_report_json(&client, json) != 0);
+    MQTT_BUMP_CONN_EPOCH(mq);
     mq->is_connected = true;
+    mqtt_client_puback_cb(NULL, 5, mq); /* Old session cannot complete OFF. */
+    assert(mq->publish_count == 2);
     mqtt_publish_drain(mq);
-    assert(writes == 7 && strstr(sent[5], ":true") && strstr(sent[6], ":false"));
-    mqtt_client_puback_cb(NULL, 6, mq);
+    assert(writes == 6 && strstr(sent[5], ":false"));
     assert(schema->node[0].pv_stat == PV_STAT_LOCAL);
-    mqtt_client_puback_cb(NULL, 7, mq);
+    mqtt_client_puback_cb(NULL, 6, mq);
     assert(schema->node[0].pv_stat == PV_STAT_CLOUD);
     assert(!mq->publish_count);
 
+    int base = writes;
     for (int i = 0; i < MQTT_PUBLISH_QUEUE_MAX; ++i) {
         assert(!report_switch(i % 2));
     }
     assert(report_switch(false) == OPRT_EXCEED_UPPER_LIMIT);
-    assert(retries == 1 && writes == 7);
+    assert(retries == 1 && writes == base);
     tuya_iot_dp_sync_process(&client);
     assert(retries == 2);
     for (int i = 0; i < MQTT_PUBLISH_QUEUE_MAX; ++i) {
-        if (writes == 7 + i) {
+        if (writes == base + i) {
             mqtt_publish_drain(mq);
-            assert(writes == 7 + i + MQTT_PUBLISH_BATCH_MAX);
+            assert(writes == base + i + MQTT_PUBLISH_BATCH_MAX);
         }
-        assert(strstr(sent[7 + i], i % 2 ? ":true" : ":false"));
-        mqtt_client_puback_cb(NULL, i + 8, mq);
+        assert(strstr(sent[base + i], i % 2 ? ":true" : ":false"));
+        mqtt_client_puback_cb(NULL, base + i + 1, mq);
     }
     assert(!mq->publish_count && schema->node[0].pv_stat == PV_STAT_LOCAL);
     tuya_iot_dp_sync_process(&client);
@@ -536,6 +552,101 @@ static void test_sync_order(dp_schema_t *schema)
     assert(!sync_due && !dp_schema_has_pending_reports(schema));
     mq->is_connected = false;
     puts("PASS DP sync: racing snapshot rejected, unrelated field recovered, unreported command excluded");
+}
+
+static void test_command_rejection(void)
+{
+    command_ret = OPRT_EXCEED_UPPER_LIMIT;
+    for (int i = 0; i < 16; ++i) {
+        cJSON *root = cJSON_Parse("{\"data\":{\"dps\":{\"1\":true}}}");
+        tuya_protocol_event_t ev = {.root_json = root, .data = cJSON_GetObjectItem(root, "data"), .user_data = &client};
+        mqtt_service_dp_receive_on(&ev);
+        cJSON_Delete(root);
+        assert(!dispatch && !command);
+        /* Direct callers retain ownership if the command could not be queued. */
+        cJSON *data = cJSON_Parse("{\"dps\":{\"1\":false}}");
+        assert(tuya_iot_dp_parse(&client, DP_CMD_BT, data) == command_ret);
+        cJSON_Delete(data);
+    }
+    command_ret = 0;
+    assert(!tuya_iot_is_connected() && !tuya_ble_is_connected() && !tuya_lan_is_connected());
+    dp_raw_t *raw = calloc(1, sizeof(*raw) + 1);
+    raw->id = 3;
+    raw->len = 1;
+    assert(tuya_iot_dp_raw_report(&client, NULL, raw, 5000) == OPRT_RESOURCE_NOT_READY);
+    free(raw);
+    puts("PASS DP commands: rejected work releases messages and preserves caller ownership");
+}
+
+static void test_replay_order(dp_schema_t *schema)
+{
+    tuya_mqtt_context_t *mq = &client.mqctx;
+    mq->is_connected = true;
+    /* Only the newer OFF was acknowledged. Replaying the older mixed
+     * packet would undo it on the broker. DP 2 still needs to be sent. */
+    dp_obj_t values[] = {{.id = 1, .type = PROP_BOOL, .value.dp_bool = true},
+                         {.id = 2, .type = PROP_BOOL, .value.dp_bool = true}};
+    assert(!tuya_iot_dp_obj_report(&client, NULL, values, 2, 0));
+    assert(!report_switch(false));
+    mqtt_publish_drain(mq);
+    assert(mq->publish_count == 2);
+    mqtt_client_puback_cb(NULL, writes, mq);
+    assert(schema->node[0].pv_stat == PV_STAT_CLOUD);
+    int before = writes;
+    mqtt_client_disconnected_cb(NULL, mq);
+    MQTT_BUMP_CONN_EPOCH(mq);
+    mq->is_connected = true;
+    tuya_iot_dp_on_connected(&client);
+    mqtt_publish_drain(mq);
+    assert(writes == before && !mq->publish_count);
+    expire_sync_timer();
+    mqtt_publish_drain(mq);
+    assert(writes == before + 1 && !strstr(sent[before], "\"1\":") && strstr(sent[before], "\"2\":true"));
+    mqtt_client_puback_cb(NULL, writes, mq);
+    assert(!mq->publish_count && !dp_schema_has_pending_reports(schema));
+    mq->is_connected = false;
+    puts("PASS reconnect: newer ACK preserved, mixed snapshot rebuilt");
+}
+
+static void test_interrupted_batch(void)
+{
+    /* An in-progress write belongs after the previous unacknowledged
+     * publish even if disconnect happens while it is outside the list. */
+    tuya_mqtt_context_t *mq = &client.mqctx;
+    int success = OPRT_OK;
+    unsigned before = callbacks;
+    mq->is_connected = true;
+    assert(!tuya_iot_dp_report_json_async(&client, "{\"1\":1}", NULL, notify, &success, 5000));
+    mqtt_publish_drain(mq);
+    int first = writes;
+    assert(!tuya_iot_dp_report_json_async(&client, "{\"1\":2}", NULL, notify, &success, 5000));
+    pthread_t writer;
+    assert(!pthread_barrier_init(&entered, NULL, 2));
+    assert(!pthread_barrier_init(&resume, NULL, 2));
+    stall_write = true;
+    assert(!pthread_create(&writer, NULL, cloud_writer, mq));
+    pthread_barrier_wait(&entered);
+    assert(!tuya_iot_dp_report_json_async(&client, "{\"1\":3}", NULL, notify, &success, 5000));
+    mqtt_client_disconnected_cb(NULL, mq);
+    pthread_barrier_wait(&resume);
+    assert(!pthread_join(writer, NULL));
+    stall_write = false;
+    pthread_barrier_destroy(&entered);
+    pthread_barrier_destroy(&resume);
+    assert(writes == first + 1 && mq->publish_count == 3);
+    MQTT_BUMP_CONN_EPOCH(mq);
+    mq->is_connected = true;
+    mqtt_client_puback_cb(NULL, first, mq);
+    assert(callbacks == before);
+    mqtt_publish_drain(mq);
+    assert(writes == first + 4);
+    assert(strstr(sent[writes - 3], ":1}") && strstr(sent[writes - 2], ":2}") && strstr(sent[writes - 1], ":3}"));
+    for (int i = 0; i < 3; ++i) {
+        mqtt_client_puback_cb(NULL, writes - i, mq);
+    }
+    assert(callbacks == before + 3 && !mq->publish_count && !mq->publish_users);
+    mq->is_connected = false;
+    puts("PASS MQTT: interrupted write preserves FIFO and callback ownership across sessions");
 }
 
 static void test_publish_deadlines(void)
@@ -747,6 +858,12 @@ static void test_lan(void)
     puts("PASS LAN: producer independent of socket lock, bounded queue, release on disconnect");
 }
 
+static void *radio_worker(void *arg)
+{
+    ble_dp_flush(arg);
+    return NULL;
+}
+
 static void test_ble(void)
 {
     tuya_ble_mgr_t ble = {.is_paired = true, .is_bound = &client.is_activated};
@@ -785,9 +902,36 @@ static void test_ble(void)
     assert(ble_writes == 7);
     worker(work_arg);
     assert(ble_writes == 8);
+
+    /* A busy radio must not stall producers. Fail the first transmission
+     * and every reschedule, then drain exactly the accepted snapshots. */
+    assert(!pthread_barrier_init(&entered, NULL, 2));
+    assert(!pthread_barrier_init(&resume, NULL, 2));
+    stall_radio = true;
+    assert(!report_switch(false));
+    pthread_t radio;
+    assert(!pthread_create(&radio, NULL, radio_worker, work_arg));
+    pthread_barrier_wait(&entered);
+    for (int i = 1; i <= BLE_DP_QUEUE_SIZE; ++i) {
+        assert(!report_switch(i % 2));
+    }
+    assert(report_switch(true) == OPRT_EXCEED_UPPER_LIMIT);
+    schedule_ret = OPRT_COM_ERROR;
+    pthread_barrier_wait(&resume);
+    assert(!pthread_join(radio, NULL));
+    pthread_barrier_destroy(&entered);
+    pthread_barrier_destroy(&resume);
+    stall_radio = false;
+    schedule_ret = 0;
+    assert(!s_ble_dp_scheduled && radio_frames == BLE_DP_QUEUE_SIZE + 1);
+    for (int i = 0; i < radio_frames; ++i) {
+        assert(radio_data[i] == i % 2);
+    }
+    puts("PASS BLE: stalled radio, failed send and reschedule, ordered recovery");
     ble_dp_stop(true);
     core_mutex_release(s_ble_dp_lock);
     core_mutex_release(s_ble_send_lock);
+    s_ble_dp_lock = s_ble_send_lock = NULL;
     s_ble_mgr = NULL;
     puts("PASS BLE: deferred string/raw, overload, scheduling failure, stale work after reconnect");
 }
@@ -817,9 +961,12 @@ int main(void)
     schema->node[1].desc.id = 2;
     test_sync_reconnect(schema);
     test_sync_order(schema);
+    test_command_rejection();
+    test_replay_order(schema);
     test_lan();
     test_lan_backpressure();
     test_publish_deadlines();
+    test_interrupted_batch();
     test_ble();
     client.is_activated = false;
     tuya_iot_dp_sync_stop(&client);

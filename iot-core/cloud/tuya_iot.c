@@ -439,7 +439,12 @@ static void mqtt_service_dp_receive_on(tuya_protocol_event_t *ev)
         return;
     }
 
-    tuya_iot_dp_parse(client, DP_CMD_MQ, cJSON_DetachItemFromObject(ev->root_json, "data"));
+    cJSON *command = cJSON_DetachItemFromObject(ev->root_json, "data");
+    int ret = tuya_iot_dp_parse(client, DP_CMD_MQ, command);
+    if (ret != OPRT_OK) {
+        cJSON_Delete(command);
+        PR_WARN("MQTT DP command rejected: %d", ret);
+    }
 }
 
 static void mqtt_service_reset_cmd_on(tuya_protocol_event_t *ev)

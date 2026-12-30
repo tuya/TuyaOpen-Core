@@ -377,10 +377,9 @@ static void mqtt_client_connected_cb(void *client, void *userdata)
     tuya_mqtt_subscribe_message_callback_register(context, context->signature.topic_in, on_subscribe_message_default,
                                                   userdata);
     PR_DEBUG("SUBSCRIBE sent for topic %s to broker.", context->signature.topic_in);
-    MQTT_SET_CONNECTED(context, true);
-    /* Signal the new link before any user callback so a consumer that saves
-     * the epoch in on_connected never sees a stale value. */
+    /* Publish the new epoch before producers can observe the new link. */
     (void)MQTT_BUMP_CONN_EPOCH(context);
+    MQTT_SET_CONNECTED(context, true);
     if (context->on_connected) {
         context->on_connected(context, context->user_data);
     }
@@ -393,17 +392,8 @@ static void mqtt_client_disconnected_cb(void *client, void *userdata)
     PR_INFO("mqtt client disconnected!");
     MQTT_SET_CONNECTED(context, false);
 
-    /* The broker forgot our in-flight QoS1 publishes with the old session.
-     * Clear their msgids so the event loop republishes them after reconnect;
-     * entries currently inside mqtt_client_publish() are left alone. */
-    if (context->publish_mutex != NULL) {
-        core_mutex_lock(context->publish_mutex);
-        for (mqtt_publish_handle_t *entry = context->publish_list; entry != NULL; entry = entry->next) {
-            entry->msgid = 0;
-        }
-        core_mutex_unlock(context->publish_mutex);
-    }
-
+    /* Keep the previous packet IDs until the next epoch. Clearing them
+     * here could move a concurrent write ahead of earlier pending frames. */
     if (context->on_disconnect) {
         context->on_disconnect(context, context->user_data);
     }
@@ -441,7 +431,7 @@ static void mqtt_client_puback_cb(void *client, uint16_t msgid, void *userdata)
     }
     mqtt_publish_handle_t **next_handle = &context->publish_list;
     for (; *next_handle; next_handle = &(*next_handle)->next) {
-        if (msgid == (*next_handle)->msgid) {
+        if (msgid && msgid == (*next_handle)->msgid && (*next_handle)->epoch == MQTT_CONN_EPOCH(context)) {
             entry = *next_handle;
             *next_handle = entry->next;
             if (context->publish_count > 0) {
@@ -886,6 +876,8 @@ static int mqtt_publish(tuya_mqtt_context_t *context, const char *topic, const u
     handle->timeout = (uint64_t)core_system_get_millisecond() +
                       (uint64_t)((timeout_ms > 0) ? timeout_ms : 5000);
     handle->cb = cb;
+    handle->check = check;
+    handle->epoch = MQTT_CONN_EPOCH(context);
     handle->user_data = user_data;
     handle->payload_length = payload_length;
     if (payload_length > 0) {
@@ -1114,7 +1106,7 @@ static uint64_t mqtt_publish_expire(tuya_mqtt_context_t *context)
 
 /* Only the MQTT loop writes queued reports. Keep the slot reserved during
  * I/O, and put QoS 1 entries back in send order before any newer reports.
- * On reconnect, clearing msgids then replays the same FIFO order. */
+ * The first entry without a current packet ID is next in FIFO order. */
 static uint64_t mqtt_publish_drain(tuya_mqtt_context_t *context)
 {
     uint64_t next = mqtt_publish_expire(context);
@@ -1126,13 +1118,14 @@ static uint64_t mqtt_publish_drain(tuya_mqtt_context_t *context)
 
     uint32_t sent = 0;
     uint64_t start = core_system_get_millisecond();
-    while (budget-- && tuya_mqtt_is_running(context)) {
+    while (budget-- && tuya_mqtt_is_running(context) && MQTT_IS_CONNECTED(context)) {
         uint64_t now = core_system_get_millisecond();
         if (now >= next || !mqtt_publish_lock(context)) {
             break;
         }
+        uint32_t epoch = MQTT_CONN_EPOCH(context);
         mqtt_publish_handle_t **link = &context->publish_list;
-        while (*link && (*link)->msgid) {
+        while (*link && (*link)->msgid && (*link)->epoch == epoch) {
             link = &(*link)->next;
         }
         mqtt_publish_handle_t *entry = *link;
@@ -1140,7 +1133,18 @@ static uint64_t mqtt_publish_drain(tuya_mqtt_context_t *context)
             mqtt_publish_unlock(context);
             break;
         }
+        /* A newer state may already have been acknowledged before the
+         * disconnect. Discard the obsolete snapshot, including mixed
+         * packets, and let DP sync rebuild only the outstanding fields. */
+        bool stale = entry->epoch != epoch && entry->check && !entry->check(entry->user_data);
         *link = entry->next;
+        if (stale) {
+            context->publish_count--;
+            mqtt_publish_unlock(context);
+            entry->next = NULL;
+            mqtt_publish_complete(entry, OPRT_RESOURCE_NOT_READY);
+            continue;
+        }
         mqtt_publish_unlock(context);
 
         /* Never hold the list lock across a TLS write or a user callback. */
@@ -1156,9 +1160,12 @@ static uint64_t mqtt_publish_drain(tuya_mqtt_context_t *context)
         bool locked = mqtt_publish_lock(context);
         bool keep = locked && !expired && entry->cb && tuya_mqtt_is_running(context);
         if (keep) {
-            entry->msgid = MQTT_IS_CONNECTED(context) ? msgid : 0;
+            entry->msgid = msgid;
+            if (msgid) {
+                entry->epoch = epoch;
+            }
             link = &context->publish_list;
-            while (*link && (*link)->msgid) {
+            while (*link && (*link)->msgid && (*link)->epoch == epoch) {
                 link = &(*link)->next;
             }
             entry->next = *link;

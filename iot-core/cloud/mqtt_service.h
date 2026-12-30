@@ -158,13 +158,15 @@ typedef struct mqtt_subscribe_handle {
 
 typedef void (*mqtt_publish_notify_cb_t)(int result, void *user_data);
 
-/* Internal admission check. Runs under the publish-list lock before insertion.
- * Must not publish, wait for I/O or call application code. */
+/* Internal snapshot check under the publish-list lock, on admission and
+ * before replay. Must not publish, wait for I/O or call application code. */
 typedef bool (*mqtt_publish_check_cb_t)(void *user_data);
 
 typedef struct mqtt_publish_handle {
     struct mqtt_publish_handle *next;
     uint16_t msgid;
+    /* Packet IDs are scoped to one connection. */
+    uint32_t epoch;
     /* Absolute deadline on the millisecond uptime clock
      * (core_system_get_millisecond), so a cloud time sync cannot move it. */
     uint64_t timeout;
@@ -173,6 +175,7 @@ typedef struct mqtt_publish_handle {
     size_t payload_length;
     mqtt_publish_notify_cb_t cb;
     void *user_data;
+    mqtt_publish_check_cb_t check;
 } mqtt_publish_handle_t;
 
 typedef struct {
